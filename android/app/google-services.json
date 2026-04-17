@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "1084838618529",
+    "project_id": "mantle-bc972",
+    "storage_bucket": "mantle-bc972.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1084838618529:android:994967ef36f5f19ae5d7e0",
+        "android_client_info": {
+          "package_name": "com.mantle"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyB9tovgIxhT8UCi020YQn7_EnFupN_vvHw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

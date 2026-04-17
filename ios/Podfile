@@ -6,6 +6,9 @@ require Pod::Executable.execute_command('node', ['-p',
   )', __dir__]).strip
 
 platform :ios, min_ios_version_supported
+# Disable New Architecture until @twilio/voice-react-native-sdk adds support.
+# Remove once Twilio ships a New-Arch-compatible release.
+ENV['RCT_NEW_ARCH_ENABLED'] = '0'
 prepare_react_native_project!
 
 linkage = ENV['USE_FRAMEWORKS']
@@ -14,8 +17,9 @@ if linkage != nil
   use_frameworks! :linkage => linkage.to_sym
 end
 
-target 'SentinelMobile' do
+target 'Mantle' do
   config = use_native_modules!
+  use_modular_headers!
 
   use_react_native!(
     :path => config[:reactNativePath],
@@ -23,7 +27,21 @@ target 'SentinelMobile' do
     :app_path => "#{Pod::Config.instance.installation_root}/.."
   )
 
+  # Google Maps SDK — required for react-native-maps PROVIDER_GOOGLE on iOS
+  # The :subspecs => ['Google'] flag compiles the Google Fabric view classes
+  # (RNMapsGoogleMapView, etc.) so New Architecture doesn't crash on nil class lookup
+  pod 'react-native-maps', path: '../node_modules/react-native-maps', :subspecs => ['Google']
+  pod 'Google-Maps-iOS-Utils'
+
   post_install do |installer|
+    # Allow GoogleMaps to build as a static framework alongside React Native
+    installer.pods_project.targets.each do |target|
+      if ['GoogleMaps', 'Google-Maps-iOS-Utils'].include?(target.name)
+        target.build_configurations.each do |config|
+          config.build_settings['DEFINES_MODULE'] = 'YES'
+        end
+      end
+    end
     react_native_post_install(
       installer,
       config[:reactNativePath],

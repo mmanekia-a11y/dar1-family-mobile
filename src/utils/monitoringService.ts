@@ -1,0 +1,289 @@
+/**
+ * Monitoring session lifecycle: start / check-in / end / telemetry
+ */
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { apiRequest, getIsOnline } from './apiClient';
+import { logger } from './logger';
+
+const SESSION_KEY = '@mantle_monitoring_session_id';
+
+// ── Session Lifecycle ────────────────────────────────────
+
+export interface StartSessionOptions {
+    checkInIntervalSeconds?: number | null;
+    facilityId?: string | null;
+    location?: { lat: number; lng: number; accuracy_m?: number } | null;
+    deviceInfo?: Record<string, any> | null;
+    metadata?: Record<string, any>;
+}
+
+/**
+ * Start a new monitoring session. Returns the session ID.
+ */
+export async function startMonitoringSession(
+    checkInIntervalSeconds: number | null = null,
+    metadata: Record<string, any> = {},
+    options: StartSessionOptions = {},
+): Promise<string | null> {
+    if (!getIsOnline()) return null;
+    try {
+        const body: Record<string, any> = {
+            check_in_interval_seconds: options.checkInIntervalSeconds ?? checkInIntervalSeconds,
+            metadata: options.metadata ?? metadata,
+        };
+        if (options.facilityId) body.facility_id = options.facilityId;
+        if (options.location) body.location = options.location;
+        if (options.deviceInfo) body.device_info = options.deviceInfo;
+
+        console.log('[Monitoring] POST /monitoring/sessions', body);
+        const res = await apiRequest<{ id: string }>('/monitoring/sessions', {
+            method: 'POST',
+            body,
+        });
+        console.log('[Monitoring] Session start response:', JSON.stringify(res));
+        const sessionId = (res as any)?.session?.id || (res as any)?.id || (res as any)?.data?.id || null;
+        if (sessionId) {
+            await AsyncStorage.setItem(SESSION_KEY, sessionId);
+            logger.info('Monitoring session started:', sessionId);
+            console.log('[Monitoring] Session ID saved to storage:', sessionId);
+        } else {
+            console.warn('[Monitoring] No valid session ID found in response. Full response:', JSON.stringify(res));
+        }
+        return sessionId;
+    } catch (e) {
+        console.error('[Monitoring] Failed to start monitoring session:', e);
+        logger.warn('Failed to start monitoring session', e);
+        return null;
+    }
+}
+
+/**
+ * Get the stored session ID (from the current shift).
+ */
+export async function getActiveSessionId(): Promise<string | null> {
+    return AsyncStorage.getItem(SESSION_KEY);
+}
+
+/**
+ * Clear a stale session ID from storage when the backend says it's no longer active.
+ */
+async function clearStaleSession(sessionId: string): Promise<void> {
+    const stored = await AsyncStorage.getItem(SESSION_KEY);
+    if (stored === sessionId) {
+        await AsyncStorage.removeItem(SESSION_KEY);
+        logger.warn('Cleared stale session from storage:', sessionId);
+    }
+}
+
+/**
+ * Record a check-in for the active session via the dedicated check-in endpoint.
+ * This resets the backend's overdue timer.
+ */
+export async function checkInSession(sessionId: string): Promise<void> {
+    if (!getIsOnline()) return;
+    try {
+        console.log('[Monitoring] POST /monitoring/sessions/' + sessionId + '/check-in');
+        await apiRequest(`/monitoring/sessions/${sessionId}/check-in`, {
+            method: 'POST',
+        });
+        logger.info('Check-in recorded:', sessionId);
+    } catch (e: any) {
+        if (e?.message?.includes('not active') || e?.status === 404) {
+            await clearStaleSession(sessionId);
+        }
+        logger.warn('Check-in failed', e);
+    }
+}
+
+/**
+ * End the active monitoring session.
+ */
+export async function endMonitoringSession(
+    sessionId: string,
+    endReason: 'manual' | 'timeout' | 'panic' = 'manual',
+): Promise<void> {
+    if (!getIsOnline()) return;
+    try {
+        console.log('[Monitoring] POST /monitoring/sessions/' + sessionId + '/end', { endReason });
+        await apiRequest(`/monitoring/sessions/${sessionId}/end`, {
+            method: 'POST',
+            body: { reason: endReason }, // EndSessionRequest uses 'reason', not 'end_reason'
+        });
+        console.log('[Monitoring] Session ended successfully:', sessionId);
+        await AsyncStorage.removeItem(SESSION_KEY);
+        logger.info('Monitoring session ended:', sessionId);
+    } catch (e: any) {
+        if (e?.message?.includes('not active') || e?.status === 404) {
+            await clearStaleSession(sessionId);
+            console.log('[Monitoring] Session already inactive, cleared stale state:', sessionId);
+        } else {
+            console.error('[Monitoring] Failed to end monitoring session:', sessionId, e);
+            logger.warn('Failed to end monitoring session', e);
+        }
+    }
+}
+
+// ── Telemetry ────────────────────────────────────────────
+
+type TelemetryEventType =
+    | 'location'
+    | 'fall_detected'
+    | 'heart_rate'
+    | 'speed'
+    | 'custom';
+
+export type SafeScoreBand = 'green' | 'amber' | 'red';
+
+export interface TelemetryResponse {
+    accepted: number;
+    escalated: boolean;
+    incident_id?: string;
+    incident_number?: string;
+}
+
+/**
+ * Compute the safe score band from a 1-100 score (higher = safer).
+ * green ≥70, amber ≥40, red <40
+ */
+export function safeScoreBand(score: number): SafeScoreBand {
+    if (score >= 70) return 'green';
+    if (score >= 40) return 'amber';
+    return 'red';
+}
+
+/**
+ * Post a telemetry event to the active session.
+ * Pass safeScore (1-100, higher=safer) to include it as top-level fields
+ * alongside the event — the backend stores and checks it directly.
+ */
+export async function postTelemetry(
+    sessionId: string,
+    eventType: TelemetryEventType,
+    data: Record<string, any>,
+    safeScore?: number,
+): Promise<TelemetryResponse | null> {
+    if (!getIsOnline()) return null;
+    try {
+        const body: Record<string, any> = {
+            events: [{
+                event_type: eventType,
+                data,
+                recorded_at: new Date().toISOString(),
+            }],
+        };
+        if (safeScore != null) {
+            body.safe_score = safeScore;
+            body.safe_score_band = safeScoreBand(safeScore);
+        }
+        const res = await apiRequest<any>(`/monitoring/sessions/${sessionId}/telemetry`, {
+            method: 'POST',
+            body,
+        });
+
+        // On location events: ping the dedicated endpoint + keep user profile fresh
+        if (eventType === 'location' && data.lat != null && data.lng != null) {
+            pingLocation(data.lat, data.lng, data.accuracy_m).catch(() => { });
+            updateUserLocation(data.lat, data.lng).catch(() => { });
+        }
+
+        console.log('[Monitoring] Telemetry post response:',body, JSON.stringify(res));
+
+        return res.data || res || null;
+    } catch (e: any) {
+        if (e?.message?.includes('not active') || e?.status === 404) {
+            await clearStaleSession(sessionId);
+        }
+        return null;
+    }
+}
+
+// ── User Location ─────────────────────────────────────────
+
+// Throttle: only PATCH /users/me once every 30 seconds (dispatch map visibility)
+let _lastLocationPatchAt = 0;
+const LOCATION_PATCH_INTERVAL_MS = 30_000;
+
+/**
+ * Ping the dedicated location endpoint during active monitoring sessions.
+ * Called on every GPS tick — no throttle needed, backend expects frequent updates.
+ */
+export async function pingLocation(lat: number, lng: number, accuracy_m?: number): Promise<void> {
+    if (!getIsOnline()) return;
+    try {
+        await apiRequest('/monitoring/location', {
+            method: 'POST',
+            body: { lat, lng, accuracy_m: accuracy_m ?? 0 },
+        });
+    } catch (e) {
+        logger.warn('[Location] Location ping failed', e);
+    }
+}
+
+/**
+ * Update the authenticated user's last_location on their profile.
+ * Throttled to 30s — keeps the dispatch map current without hammering the API.
+ * Called regardless of whether a session is active.
+ */
+export async function updateUserLocation(lat: number, lng: number): Promise<void> {
+    const now = Date.now();
+    if (now - _lastLocationPatchAt < LOCATION_PATCH_INTERVAL_MS) return;
+    _lastLocationPatchAt = now;
+
+    if (!getIsOnline()) return;
+    try {
+        await apiRequest('/users/me', {
+            method: 'PATCH',
+            body: {
+                last_location: {
+                    lat,
+                    lng,
+                    updated_at: new Date().toISOString(),
+                },
+            },
+        });
+        logger.info('[Location] User profile location updated:', { lat, lng });
+    } catch (e) {
+        logger.warn('[Location] Failed to update user profile location', e);
+    }
+}
+
+
+/**
+ * Override the safety score for a session — allows the worker to correct a false positive.
+ * override_score must be 1-100 (same safe score scale, higher = safer).
+ */
+export async function overrideSessionScore(
+    sessionId: string,
+    overrideScore: number,
+    reason: string,
+): Promise<void> {
+    if (!getIsOnline()) return;
+    try {
+        await apiRequest(`/monitoring/sessions/${sessionId}/override`, {
+            method: 'PATCH',
+            body: { override_score: overrideScore, reason },
+        });
+        logger.info('[Monitoring] Score override submitted:', { sessionId, overrideScore, reason });
+    } catch (e: any) {
+        if (e?.message?.includes('not active') || e?.status === 404) {
+            await clearStaleSession(sessionId);
+        }
+        logger.warn('[Monitoring] Failed to submit score override', e);
+    }
+}
+
+/**
+ * Fetch telemetry history for a session.
+ * The backend might not implement this, so we handle 404/errors gracefully.
+ */
+export async function fetchTelemetry(sessionId: string): Promise<any[]> {
+    if (!getIsOnline()) return [];
+    try {
+        const res = await apiRequest<any[]>(`/monitoring/sessions/${sessionId}/telemetry`, {
+            method: 'GET',
+        });
+        return Array.isArray(res) ? res : res?.data ? (Array.isArray(res.data) ? res.data : []) : [];
+    } catch {
+        return [];
+    }
+}
