@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import { Alert } from 'react-native';
 import type { AuthState, ResponderStatus } from '../types';
 import {
     getAuthState as loadAuthState,
@@ -7,6 +8,7 @@ import {
     updateResponderStatus,
     registerDevice,
 } from '../utils/authService';
+import { setSessionExpiredHandler } from '../utils/apiClient';
 
 interface AuthContextType {
     authState: AuthState;
@@ -47,6 +49,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 setIsLoading(false);
             }
         })();
+    }, []);
+
+    // Register a global handler so apiClient can force logout when the token
+    // is invalid and the refresh attempt also fails.
+    useEffect(() => {
+        setSessionExpiredHandler(async () => {
+            await logoutResponder();
+            setAuthState(defaultAuthState);
+            Alert.alert(
+                'Session Expired',
+                'Your session has expired. Please sign in again.',
+                [{ text: 'OK' }]
+            );
+        });
     }, []);
 
     const login = useCallback(async (email: string, password: string) => {

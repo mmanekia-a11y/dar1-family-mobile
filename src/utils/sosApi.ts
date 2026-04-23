@@ -20,6 +20,21 @@ export interface SOSResult {
     message?: string;
 }
 
+export interface ConversationMessage {
+    role: 'system' | 'worker';
+    content: string;
+}
+
+export interface ClassifyResult {
+    classification: string;
+    confidence: number;
+    emergency_type: string;
+    sop_started: boolean;
+    safe_score: number | null;
+    safe_score_band: string | null;
+    message_to_worker: string | null;
+}
+
 export interface ClassifyOptions {
     /** One of the option strings from the UI, e.g. 'workplace_violence', 'medical', 'other' */
     selectedOptions?: string[];
@@ -32,6 +47,11 @@ export interface ClassifyOptions {
     sessionId?: string;
     /** Raw audio file URI — transcribed by Whisper when audioTranscript is absent */
     audioUri?: string;
+    /**
+     * Conversation context from the AI triage flow.
+     * When provided, the backend ignores client_classification and current_risk_score.
+     */
+    conversation?: ConversationMessage[];
 }
 
 /**
@@ -68,26 +88,40 @@ export async function triggerSOS(
 
 /**
  * Step 2: Classify the incident after the worker provides context.
- * Sends multipart/form-data so an audio file can be included when available.
+ * Sends multipart/form-data so an audio file or conversation can be included.
+ *
+ * When opts.conversation is provided the backend ignores client_classification
+ * and current_risk_score — those fields are omitted automatically.
  */
 export async function classifyIncident(
     incidentId: string,
     opts: ClassifyOptions,
-): Promise<void> {
-    if (!getIsOnline()) return;
+): Promise<ClassifyResult | null> {
+    if (!getIsOnline()) return null;
     try {
-        if (opts.audioUri) {
-            // Multipart — needed when an audio clip is attached
+        const hasConversation = opts.conversation && opts.conversation.length > 0;
+
+        if (opts.audioUri || hasConversation) {
+            // Multipart — needed when an audio clip or conversation is attached
             const formData = new FormData();
-            if (opts.selectedOptions?.length) {
-                formData.append('selected_options', JSON.stringify(opts.selectedOptions));
+
+            if (hasConversation) {
+                formData.append('conversation', JSON.stringify(opts.conversation));
+            } else {
+                // Only send these when conversation is absent
+                if (opts.selectedOptions?.length) {
+                    formData.append('selected_options', JSON.stringify(opts.selectedOptions));
+                }
+                if (opts.textDescription) formData.append('text_description', opts.textDescription);
+                if (opts.audioTranscript) formData.append('audio_transcript', opts.audioTranscript);
+                if (opts.clientClassification) formData.append('client_classification', opts.clientClassification);
+                if (opts.currentRiskScore != null) formData.append('current_risk_score', String(opts.currentRiskScore));
             }
-            if (opts.textDescription) formData.append('text_description', opts.textDescription);
-            if (opts.audioTranscript) formData.append('audio_transcript', opts.audioTranscript);
-            if (opts.clientClassification) formData.append('client_classification', opts.clientClassification);
-            if (opts.currentRiskScore != null) formData.append('current_risk_score', String(opts.currentRiskScore));
+
             if (opts.sessionId) formData.append('session_id', opts.sessionId);
-            formData.append('audio', { uri: opts.audioUri, name: 'classification.m4a', type: 'audio/m4a' } as any);
+            if (opts.audioUri) {
+                formData.append('audio', { uri: opts.audioUri, name: 'classification.m4a', type: 'audio/m4a' } as any);
+            }
 
             const token = await getAccessToken();
             const res = await fetch(
@@ -98,9 +132,15 @@ export async function classifyIncident(
                     headers: token ? { Authorization: `Bearer ${token}` } : {},
                 }
             );
-            if (!res.ok) logger.warn('[SOS] classifyIncident returned', res.status);
+            if (!res.ok) {
+                logger.warn('[SOS] classifyIncident returned', res.status);
+                return null;
+            }
+            const json = await res.json();
+            logger.info('[SOS] Incident classified:', incidentId);
+            return (json?.data ?? json) as ClassifyResult;
         } else {
-            // JSON body when no audio file
+            // JSON body when no audio file and no conversation
             const body: Record<string, any> = {};
             if (opts.selectedOptions?.length) body.selected_options = opts.selectedOptions;
             if (opts.textDescription) body.text_description = opts.textDescription;
@@ -109,11 +149,12 @@ export async function classifyIncident(
             if (opts.currentRiskScore != null) body.current_risk_score = opts.currentRiskScore;
             if (opts.sessionId) body.session_id = opts.sessionId;
 
-            await apiRequest(`/incidents/${incidentId}/classify`, { method: 'POST', body });
+            const res = await apiRequest<any>(`/incidents/${incidentId}/classify`, { method: 'POST', body });
+            logger.info('[SOS] Incident classified:', incidentId, opts.clientClassification ?? opts.selectedOptions);
+            return (res?.data ?? res) as ClassifyResult;
         }
-
-        logger.info('[SOS] Incident classified:', incidentId, opts.clientClassification ?? opts.selectedOptions);
     } catch (e) {
         logger.warn('[SOS] classifyIncident failed:', e);
+        return null;
     }
 }

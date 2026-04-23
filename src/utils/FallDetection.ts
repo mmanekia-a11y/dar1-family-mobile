@@ -155,7 +155,7 @@ export class FallDetector {
             }
         } catch {
             // Sensor library not available — use simulated monitoring
-            console.warn('[FallDetection] react-native-sensors not available, using stub mode');
+            // console.warn('[FallDetection] react-native-sensors not available, using stub mode');
         }
 
         if (!sensorAvailable) {

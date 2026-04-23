@@ -45,6 +45,9 @@ export type RootStackParamList = {
     incidentId: string;
     incidentNumber: string;
     initialTimeline: TimelineEntry[];
+    triggerSource?: 'immediate' | 'slider';
+    fromScreen?: 'ShiftMode';
+    locationOverride?: string;
   };
   Map: {
     category: IncidentCategory;
@@ -63,8 +66,8 @@ export type RootStackParamList = {
   Settings: undefined;
   IncidentHistory: undefined;
   LoneWorker: undefined;
-  ShiftMode: { sessionId: string | null; checkInInterval: number };
-  EmergencyActive: { sessionId: string | null };
+  ShiftMode: { sessionId: string | null; checkInInterval: number; locationOverride?: string; locationOverrideCoords?: { lat: number; lng: number } };
+  EmergencyActive: { sessionId: string | null; fromScreen?: 'ShiftMode'; locationOverride?: string };
   MedicalID: undefined;
   // Auth & Responder screens
   Login: undefined;
@@ -91,6 +94,7 @@ function AppNavigator() {
   // undefined = not yet loaded; null = loaded, nothing to recover
   const [recoveredScreen, setRecoveredScreen] = useState<ActiveIncidentScreen | null | undefined>(undefined);
   const recoveryHandled = useRef(false);
+  const prevAuthenticated = useRef(authState.isAuthenticated);
 
   useEffect(() => {
     Promise.all([
@@ -98,6 +102,17 @@ function AppNavigator() {
       loadActiveIncidentScreen().then(s => setRecoveredScreen(s ?? null)),
     ]);
   }, []);
+
+  // Navigate to Login whenever the user transitions from authenticated → unauthenticated
+  // (covers both manual logout and token expiry forcing a session clear).
+  useEffect(() => {
+    const wasAuthenticated = prevAuthenticated.current;
+    prevAuthenticated.current = authState.isAuthenticated;
+
+    if (wasAuthenticated && !authState.isAuthenticated && navigationRef.isReady()) {
+      navigationRef.reset({ index: 0, routes: [{ name: 'Login' }] });
+    }
+  }, [authState.isAuthenticated]);
 
   // Once the navigator is rendered and a recovered screen exists, navigate to it.
   useEffect(() => {

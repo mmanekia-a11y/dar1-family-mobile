@@ -15,7 +15,9 @@
  */
 
 import audioRecorderPlayer from 'react-native-audio-recorder-player';
-import { Platform, Alert } from 'react-native';
+import { Platform, Alert, NativeModules } from 'react-native';
+
+const { AudioSessionModule } = NativeModules;
 import RNFS from 'react-native-fs';
 import { getAccessToken, getIsOnline } from './apiClient';
 import { logger } from './logger';
@@ -86,17 +88,67 @@ class ChunkedAudioRecorder {
         if (this.active) {
             throw new Error('Cannot start a manual recording while session recording is active.');
         }
+        if (Platform.OS === 'ios') {
+            await AudioSessionModule?.enableMixWithOthers();
+        }
         const dir = Platform.OS === 'ios' ? RNFS.DocumentDirectoryPath : RNFS.CachesDirectoryPath;
         await this.recorder.startRecorder(`${dir}/mantle_note_${Date.now()}.m4a`);
     }
 
-    /**
-     * Stop the manual recording and return the result.
-     */
     async stopRecording(): Promise<AudioRecordingResult> {
         const fileUri = await this.recorder.stopRecorder();
+        if (Platform.OS === 'ios') {
+            await AudioSessionModule?.resetAudioSession();
+        }
         return { audioUrl: fileUri ?? '', duration: 0 };
     }
+
+    // ── Playback ────────────────────────────────────────
+
+    private playbackFinishedCallback: (() => void) | null = null;
+
+    /**
+     * Play a local or remote audio file.
+     * Stops and restarts the Voice session around playback so the audio
+     * session is free on iOS (Voice and the player conflict otherwise).
+     * @param url  file:// URI or bare path
+     * @param onFinished  called when playback ends naturally
+     */
+    async startPlayback(url: string, onFinished?: () => void): Promise<void> {
+        this.playbackFinishedCallback = onFinished ?? null;
+        // iOS: ensure the AVAudioSession is in a mode that allows audio output.
+        // After Voice recognition stops, the category is left as .record which
+        // blocks AVAudioPlayer. enableMixWithOthers sets .playAndRecord + mixing,
+        // which allows both output and future microphone use.
+        if (Platform.OS === 'ios') {
+            await AudioSessionModule?.enableMixWithOthers();
+        }
+        // Normalize to file:// so startPlayer works on both iOS and Android
+        const normalizedUrl = url.startsWith('file://') || url.startsWith('http')
+            ? url
+            : `file://${url}`;
+        this.recorder.addPlaybackEndListener((e) => {
+            this.recorder.stopPlayer().catch(() => {});
+            this.recorder.removePlaybackEndListener();
+            if (Platform.OS === 'ios') {
+                AudioSessionModule?.resetAudioSession();
+            }
+            const cb = this.playbackFinishedCallback;
+            this.playbackFinishedCallback = null;
+            cb?.();
+        });
+        await this.recorder.startPlayer(normalizedUrl);
+    }
+
+    async stopPlayback(): Promise<void> {
+        this.recorder.removePlaybackEndListener();
+        this.playbackFinishedCallback = null;
+        await this.recorder.stopPlayer().catch(() => {});
+        if (Platform.OS === 'ios') {
+            await AudioSessionModule?.resetAudioSession();
+        }
+    }
+
 
     // ── Private ─────────────────────────────────────────
 
@@ -112,16 +164,24 @@ class ChunkedAudioRecorder {
         const fileName = this.chunkFileName(index);
         const recordedAt = new Date().toISOString();
 
-        // Suspend the background voice listener so it releases the mic before
-        // the audio recorder tries to open it — both can't hold it simultaneously.
+        // iOS: configure AVAudioSession to allow mic sharing with the voice recognizer.
+        // Android: suspend the voice listener to release the mic exclusively.
         const listener = getBackgroundListener();
-        await listener.suspend();
+        if (Platform.OS === 'ios') {
+            await AudioSessionModule?.enableMixWithOthers();
+        } else {
+            await listener.suspend();
+        }
 
         try {
             await this.recorder.startRecorder(fileName);
         } catch (e) {
             logger.warn('[Audio] Failed to start chunk', index, e);
-            await listener.resume();
+            if (Platform.OS === 'ios') {
+                await AudioSessionModule?.resetAudioSession();
+            } else {
+                await listener.resume();
+            }
             if (this.active) {
                 this.chunkTimer = setTimeout(() => this.recordNextChunk(), 1000);
             }
@@ -130,7 +190,11 @@ class ChunkedAudioRecorder {
 
         this.chunkTimer = setTimeout(async () => {
             if (!this.active) {
-                await listener.resume();
+                if (Platform.OS === 'ios') {
+                    await AudioSessionModule?.resetAudioSession();
+                } else {
+                    await listener.resume();
+                }
                 return;
             }
 
@@ -141,11 +205,13 @@ class ChunkedAudioRecorder {
                 logger.warn('[Audio] Failed to stop chunk', index, e);
             }
 
-            // Return the mic to the voice listener before uploading / looping
-            await listener.resume();
+            if (Platform.OS === 'ios') {
+                await AudioSessionModule?.resetAudioSession();
+            } else {
+                await listener.resume();
+            }
 
             if (fileUri) {
-                // Upload fire-and-forget so it doesn't delay the next chunk
                 this.uploadChunk(fileUri, index, recordedAt).catch(e =>
                     logger.warn('[Audio] Chunk upload error', index, e)
                 );

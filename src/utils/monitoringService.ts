@@ -272,6 +272,51 @@ export async function overrideSessionScore(
     }
 }
 
+// ── Escalation ───────────────────────────────────────────
+
+export interface EscalateSessionOptions {
+    /** Conversation context that explains why escalation is happening. */
+    conversation?: Array<{ role: 'system' | 'worker'; content: string }>;
+    /** Plain-text fallback when conversation is absent. */
+    transcript?: string;
+    /** Why the escalation was triggered, e.g. 'score_threshold'. */
+    reason?: string;
+    /** Override the detected emergency type. */
+    emergency_type?: string | null;
+}
+
+/**
+ * Explicitly escalate a monitoring session with context.
+ * Workers can call this on their own session; commanders can call it on any session.
+ * When called by the session owner the backend sets trigger_source to 'ai_detected'.
+ */
+export async function escalateSession(
+    sessionId: string,
+    opts: EscalateSessionOptions = {},
+): Promise<{ incident_id?: string; incident_number?: string } | null> {
+    if (!getIsOnline()) return null;
+    try {
+        const body: Record<string, any> = {};
+        if (opts.conversation?.length) body.conversation = opts.conversation;
+        if (opts.transcript) body.transcript = opts.transcript;
+        if (opts.reason) body.reason = opts.reason;
+        if (opts.emergency_type !== undefined) body.emergency_type = opts.emergency_type;
+
+        const res = await apiRequest<any>(`/monitoring/sessions/${sessionId}/escalate`, {
+            method: 'POST',
+            body,
+        });
+        logger.info('[Monitoring] Session escalated:', sessionId);
+        return res?.data ?? res ?? null;
+    } catch (e: any) {
+        if (e?.message?.includes('not active') || e?.status === 404) {
+            await clearStaleSession(sessionId);
+        }
+        logger.warn('[Monitoring] Failed to escalate session', e);
+        return null;
+    }
+}
+
 /**
  * Fetch telemetry history for a session.
  * The backend might not implement this, so we handle 404/errors gracefully.

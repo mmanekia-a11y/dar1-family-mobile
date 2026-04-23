@@ -6,173 +6,203 @@ struct HomeView: View {
     @EnvironmentObject var sessionManager: WatchSessionManager
     @EnvironmentObject var safeModeManager: WatchSafeModeManager
 
-    @State private var sosHoldProgress: CGFloat = 0
-    @State private var sosTriggered = false
+    @State private var holdProgress: CGFloat = 0
+    @State private var triggered = false
+    @State private var safeTapped = false
+    @State private var helpTapped = false
 
-    private let sosHoldDuration: Double = 1.5
+    private let holdDuration: Double = 1.2
 
     var body: some View {
-        VStack(spacing: 6) {
-
-            if !sessionManager.isSessionActivated {
-                connectivityWarning
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            } else {
-                Spacer().frame(height: 2)
-            }
-
-            // ── SOS Section (Compressed) ───────────
-            VStack(spacing: 2) {
-                sosButton
-            }
-
-            // ── Secondary Actions (Horizontal) ─────
-            HStack(spacing: 6) {
-                urgentHelpTile
-                safeModeTile
-            }
-            .padding(.horizontal, 2)
-            .padding(.bottom, 2)
-        }
-        .padding(.horizontal, 4)
-        .animation(.spring(), value: sessionManager.isSessionActivated)
-    }
-
-    // MARK: - Components
-
-    private var connectivityWarning: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 8))
-                .foregroundColor(.yellow)
-            Text("Phone Disconnected")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundColor(.yellow)
-        }
-        .padding(.vertical, 2)
-        .padding(.horizontal, 8)
-        .background(Color.yellow.opacity(0.15))
-        .cornerRadius(4)
-    }
-
-    private var sosButton: some View {
         ZStack {
-            // Static background glow
-            Circle()
-                .fill(Color.red.opacity(0.1))
-                .frame(width: 70, height: 70)
-                .opacity(sosHoldProgress > 0 ? 0 : 1)
+            Color.black.ignoresSafeArea()
 
-            // Progress Ring
-            Circle()
-                .trim(from: 0, to: sosHoldProgress)
-                .stroke(
-                    AngularGradient(gradient: Gradient(colors: [.red, .orange, .red]), center: .center),
-                    style: StrokeStyle(lineWidth: 3, lineCap: .round)
-                )
-                .rotationEffect(.degrees(-90))
-                .frame(width: 66, height: 66)
-
-            // Main Button
-            ZStack {
-                Circle()
-                    .fill(sosTriggered ? Color.green : Color.red)
-                    .shadow(color: .black.opacity(0.3), radius: 1, x: 0, y: 1)
-
-                VStack(spacing: 0) {
-                    Image(systemName: sosTriggered ? "checkmark" : "sos")
-                        .font(.system(size: 20, weight: .black))
-                    if !sosTriggered {
-                        Text("HOLD")
-                            .font(.system(size: 7, weight: .heavy))
-                            .tracking(0.5)
-                    }
+            VStack(spacing: 5) {
+                emergencyButton
+                HStack(spacing: 5) {
+                    safeModeButton
+                    helpButton
                 }
             }
-            .frame(width: 58, height: 58)
+            .padding(5)
+
+            // Connectivity dot — top-right corner overlay, non-intrusive
+            VStack {
+                HStack {
+                    Spacer()
+                    Circle()
+                        .fill(sessionManager.isSessionActivated ? Color.green : Color.red.opacity(0.8))
+                        .frame(width: 5, height: 5)
+                        .padding(.top, 2)
+                        .padding(.trailing, 4)
+                }
+                Spacer()
+            }
         }
-        .contentShape(Circle())
+        .animation(.easeInOut, value: sessionManager.isSessionActivated)
+    }
+
+    // MARK: - 911 Button
+
+    private var emergencyButton: some View {
+        ZStack(alignment: .leading) {
+            // Hold progress fill
+            GeometryReader { geo in
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.orange, Color.red],
+                            startPoint: .leading, endPoint: .trailing
+                        )
+                    )
+                    .frame(width: geo.size.width * holdProgress)
+                    .animation(.linear(duration: holdDuration), value: holdProgress)
+            }
+
+            // Base fill
+            RoundedRectangle(cornerRadius: 14)
+                .fill(
+                    triggered
+                        ? LinearGradient(
+                            colors: [Color(red: 0.1, green: 0.72, blue: 0.3), Color(red: 0.05, green: 0.45, blue: 0.18)],
+                            startPoint: .leading, endPoint: .trailing)
+                        : LinearGradient(
+                            colors: [Color(red: 0.92, green: 0.1, blue: 0.1), Color(red: 0.6, green: 0, blue: 0)],
+                            startPoint: .leading, endPoint: .trailing)
+                )
+                .opacity(holdProgress > 0 && !triggered ? 0.35 : 1.0)
+
+            // Label
+            HStack {
+                Spacer()
+                if triggered {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 18, weight: .black))
+                        Text("Sent")
+                            .font(.system(size: 18, weight: .black, design: .rounded))
+                    }
+                    .foregroundColor(.white)
+                } else {
+                    HStack(alignment: .lastTextBaseline, spacing: 7) {
+                        Text("911")
+                            .font(.system(size: 28, weight: .black, design: .rounded))
+                            .foregroundColor(.white)
+                        Text("HOLD")
+                            .font(.system(size: 9, weight: .heavy))
+                            .foregroundColor(.white.opacity(0.55))
+                            .tracking(1.5)
+                    }
+                }
+                Spacer()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
         .onLongPressGesture(
-            minimumDuration: sosHoldDuration,
+            minimumDuration: holdDuration,
             pressing: { isPressing in
                 if isPressing {
-                    withAnimation(.linear(duration: sosHoldDuration)) {
-                        sosHoldProgress = 1.0
+                    withAnimation(.linear(duration: holdDuration)) {
+                        holdProgress = 1.0
                     }
-                } else if !sosTriggered {
+                } else if !triggered {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) {
-                        sosHoldProgress = 0
+                        holdProgress = 0
                     }
                 }
             },
-            perform: {
-                fireSOS()
-            }
+            perform: { fire911() }
         )
     }
 
-    private var urgentHelpTile: some View {
-        Button {
-            WKInterfaceDevice.current().play(.notification)
-            sessionManager.triggerUrgentHelp()
-        } label: {
-            VStack(spacing: 4) {
-                Image(systemName: "person.fill.badge.plus")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.orange)
-                
-                Text("Urgent")
-                    .font(.system(size: 11, weight: .bold))
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(Color.white.opacity(0.1))
-            .cornerRadius(10)
-        }
-        .buttonStyle(.plain)
-    }
+    // MARK: - Safe Mode Button
 
-    private var safeModeTile: some View {
+    private var safeModeButton: some View {
         Button {
             WKInterfaceDevice.current().play(.click)
-            if safeModeManager.isActive {
-                safeModeManager.disable()
-            } else {
-                safeModeManager.enable()
+            withAnimation(.spring(response: 0.12)) { safeTapped = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                withAnimation { safeTapped = false }
             }
+            sessionManager.activateSafeMode()
         } label: {
-            VStack(spacing: 4) {
-                Image(systemName: safeModeManager.isActive ? "shield.fill" : "shield")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(safeModeManager.isActive ? .blue : .gray)
-                
-                Text(safeModeManager.isActive ? "Safe On" : "Safe Mode")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(safeModeManager.isActive ? .blue : .white)
+            VStack(spacing: 5) {
+                Image(systemName: "shield.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(.white)
+                Text("Safe Mode")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.white)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(Color.white.opacity(0.1))
-            .cornerRadius(10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(
+                        LinearGradient(
+                            colors: safeTapped
+                                ? [Color(red: 0.3, green: 0.6, blue: 1.0), Color(red: 0.15, green: 0.35, blue: 0.85)]
+                                : [Color(red: 0.12, green: 0.32, blue: 0.72), Color(red: 0.06, green: 0.16, blue: 0.46)],
+                            startPoint: .top, endPoint: .bottom
+                        )
+                    )
+            )
         }
         .buttonStyle(.plain)
+        .scaleEffect(safeTapped ? 0.93 : 1.0)
+        .animation(.spring(response: 0.12), value: safeTapped)
     }
 
-    // MARK: - SOS fire
+    // MARK: - Help Button
 
-    private func fireSOS() {
-        guard !sosTriggered else { return }
-        sosTriggered = true
-        sosHoldProgress = 1.0
+    private var helpButton: some View {
+        Button {
+            WKInterfaceDevice.current().play(.notification)
+            withAnimation(.spring(response: 0.12)) { helpTapped = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                withAnimation { helpTapped = false }
+            }
+            sessionManager.triggerUrgentHelp()
+        } label: {
+            VStack(spacing: 5) {
+                Image(systemName: "hand.raised.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(.white)
+                Text("Help")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.white)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(
+                        LinearGradient(
+                            colors: helpTapped
+                                ? [Color(red: 1.0, green: 0.62, blue: 0.12), Color(red: 0.85, green: 0.38, blue: 0)]
+                                : [Color(red: 0.82, green: 0.42, blue: 0.0), Color(red: 0.5, green: 0.2, blue: 0.0)],
+                            startPoint: .top, endPoint: .bottom
+                        )
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .scaleEffect(helpTapped ? 0.93 : 1.0)
+        .animation(.spring(response: 0.12), value: helpTapped)
+    }
 
-        WKInterfaceDevice.current().play(.failure) // strong haptic
+    // MARK: - Actions
+
+    private func fire911() {
+        guard !triggered else { return }
+        triggered = true
+        holdProgress = 1.0
+        WKInterfaceDevice.current().play(.failure)
         sessionManager.triggerSOS()
 
-        // Reset after 3 seconds
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-            withAnimation {
-                sosTriggered = false
-                sosHoldProgress = 0
+            withAnimation(.spring()) {
+                triggered = false
+                holdProgress = 0
             }
         }
     }

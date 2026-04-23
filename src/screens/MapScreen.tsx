@@ -10,6 +10,7 @@ import {
     Linking,
     Platform,
     Dimensions,
+    Image,
 } from 'react-native';
 import MapView, { Marker, Circle, Polyline, PROVIDER_GOOGLE } from 'react-native-maps';
 import Geolocation from '@react-native-community/geolocation';
@@ -18,12 +19,15 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { IncidentCategory, LocationData } from '../types';
 import { call911 } from '../utils/emergencyCall';
 import { useTheme } from '../contexts/ThemeContext';
+import { useAuth } from '../contexts/AuthContext';
+import HoldButton from '../components/HoldButton';
+import { api } from '../utils/apiClient';
 
 // ── Types ──────────────────────────────────────────────
 
 type RootStackParamList = {
     Timeline: { category: IncidentCategory; incidentId: string; initialTimeline: any[] };
-    Map: { category: IncidentCategory; incidentId: string; incidentLocation?: LocationData };
+    Map: { category: IncidentCategory; incidentId: string; incidentNumber?: string; incidentLocation?: LocationData };
     LoneWorker: undefined;
 };
 
@@ -63,10 +67,11 @@ const DARK_MAP_STYLE = [
 // ── Component ──────────────────────────────────────────
 
 export default function MapScreen({ route, navigation }: Props) {
-    const { category, incidentId, incidentLocation } = route.params;
+    const { category, incidentId, incidentNumber, incidentLocation } = route.params;
     const mapRef = useRef<MapView>(null);
     const pulseAnim = useRef(new Animated.Value(1)).current;
     const { colors } = useTheme();
+    const { authState } = useAuth();
     const styles = useMemo(() => makeStyles(colors), [colors]);
 
     const [userLocation, setUserLocation] = useState<{ latitude: number; longitude: number } | null>(null);
@@ -74,6 +79,25 @@ export default function MapScreen({ route, navigation }: Props) {
     const [mapMode, setMapMode] = useState<MapMode>('standard');
     const [showPanel, setShowPanel] = useState(true);
     const [accuracyMeters, setAccuracyMeters] = useState<number | null>(null);
+
+    // ── User avatar ──────────────────────────────────────
+    const [avatarUri, setAvatarUri] = useState<string | null>(null);
+    const [avatarError, setAvatarError] = useState(false);
+    const userName = authState.responderProfile?.name || 'You';
+
+    useEffect(() => {
+        api.get<any>('/users/me').then(res => {
+            const data = (res as any)?.data ?? res;
+            const raw = data?.profile_picture || data?.profile_picture_url || data?.avatar_url || data?.photo_url || null;
+            if (!raw) return;
+            if (raw.startsWith('http://') || raw.startsWith('https://') || raw.startsWith('data:')) {
+                setAvatarUri(raw);
+            } else {
+                const mime = raw.startsWith('/9j/') ? 'image/jpeg' : 'image/png';
+                setAvatarUri(`data:${mime};base64,${raw}`);
+            }
+        }).catch(() => {});
+    }, []);
 
     // Incident location: use prop if available, otherwise fall back to the user's
     // current GPS position (the location they were at when the incident was created).
@@ -224,7 +248,7 @@ export default function MapScreen({ route, navigation }: Props) {
                 ref={mapRef}
                 style={StyleSheet.absoluteFillObject}
                 provider={PROVIDER_GOOGLE}
-                customMapStyle={mapMode === 'standard' ? DARK_MAP_STYLE : undefined}
+                customMapStyle={colors.isDark && mapMode === 'standard' ? DARK_MAP_STYLE : undefined}
                 mapType={mapMode === 'standard' ? 'standard' : mapMode}
                 initialRegion={initialRegion}
                 showsUserLocation={false}
@@ -290,11 +314,28 @@ export default function MapScreen({ route, navigation }: Props) {
                         <Marker
                             coordinate={userLocation}
                             title="Your Location"
-                            anchor={{ x: 0.5, y: 0.5 }}
+                            anchor={{ x: 0.5, y: 1 }}
                             zIndex={1}
                         >
-                            <Animated.View style={[styles.userPulseRing, { zIndex: 1, transform: [{ scale: pulseAnim }] }]} />
-                            <View style={styles.userDot} />
+                            <View style={styles.userMarkerContainer}>
+                                <View style={styles.userAvatarCircle}>
+                                    <View style={styles.userAvatarInner}>
+                                        {avatarUri && !avatarError ? (
+                                            <Image
+                                                source={{ uri: avatarUri }}
+                                                style={styles.userAvatarImage}
+                                                onError={() => setAvatarError(true)}
+                                            />
+                                        ) : (
+                                            <Text style={styles.userAvatarInitial}>
+                                                {userName.charAt(0).toUpperCase()}
+                                            </Text>
+                                        )}
+                                    </View>
+                                </View>
+                                <View style={styles.userMarkerLine} />
+                                <View style={styles.userFloorDot} />
+                            </View>
                         </Marker>
 
                         {/* Route line */}
@@ -313,15 +354,19 @@ export default function MapScreen({ route, navigation }: Props) {
             {/* ── Header overlay ── */}
             <View style={[styles.header, { borderBottomColor: categoryColor + '66' }]}>
                 <TouchableOpacity onPress={() => navigation.goBack()} style={styles.headerIconBtn}>
-                    <Icon name="arrow-back-ios" size={22} color="#f1f5f9" />
+                    <Icon name="arrow-back-ios" size={22} color={colors.text} />
                 </TouchableOpacity>
 
                 <View style={styles.headerCenter}>
-                    <View style={[styles.categoryChip, { backgroundColor: categoryColor + '22', borderColor: categoryColor + '55' }]}>
-                        <View style={[styles.categoryDot, { backgroundColor: categoryColor }]} />
-                        <Text style={[styles.categoryChipText, { color: categoryColor }]}>{category}</Text>
-                    </View>
-                    <Text style={styles.incidentIdText}>#{incidentId}</Text>
+                    {category && (
+                        <View style={[styles.categoryChip, { backgroundColor: categoryColor + '22', borderColor: categoryColor + '55' }]}>
+                            <View style={[styles.categoryDot, { backgroundColor: categoryColor }]} />
+                            <Text style={[styles.categoryChipText, { color: categoryColor }]}>{category}</Text>
+                        </View>
+                    )}
+                    {(incidentNumber || incidentId) && (
+                        <Text style={styles.incidentIdText}>#{incidentNumber || incidentId}</Text>
+                    )}
                 </View>
 
                 <TouchableOpacity onPress={openDirections} style={styles.headerIconBtn}>
@@ -332,10 +377,10 @@ export default function MapScreen({ route, navigation }: Props) {
             {/* ── Floating right controls ── */}
             <View style={styles.floatingControls}>
                 <TouchableOpacity style={styles.controlBtn} onPress={handleRecenter}>
-                    <Icon name="my-location" size={20} color={userLocation ? '#10b981' : '#475569'} />
+                    <Icon name="my-location" size={20} color={userLocation ? colors.accentGreen : colors.textMuted} />
                 </TouchableOpacity>
                 <TouchableOpacity style={styles.controlBtn} onPress={handleFitAll}>
-                    <Icon name="fit-screen" size={20} color="#94a3b8" />
+                    <Icon name="fit-screen" size={20} color={colors.textSecondary} />
                 </TouchableOpacity>
                 <TouchableOpacity
                     style={styles.controlBtn}
@@ -349,7 +394,7 @@ export default function MapScreen({ route, navigation }: Props) {
                     <Icon
                         name={mapMode === 'satellite' ? 'satellite' : mapMode === 'hybrid' ? 'layers' : 'map'}
                         size={20}
-                        color="#94a3b8"
+                        color={colors.textSecondary}
                     />
                 </TouchableOpacity>
             </View>
@@ -372,7 +417,7 @@ export default function MapScreen({ route, navigation }: Props) {
             )}
 
             {/* ── Panel toggle ── */}
-            <TouchableOpacity
+            {/* <TouchableOpacity
                 style={[
                     styles.panelToggle,
                     { bottom: showPanel ? 216 : 20 },
@@ -380,8 +425,8 @@ export default function MapScreen({ route, navigation }: Props) {
                 onPress={() => setShowPanel(v => !v)}
                 activeOpacity={0.8}
             >
-                <Icon name={showPanel ? 'keyboard-arrow-down' : 'keyboard-arrow-up'} size={22} color="#94a3b8" />
-            </TouchableOpacity>
+                <Icon name={showPanel ? 'keyboard-arrow-down' : 'keyboard-arrow-up'} size={22} color={colors.textMuted} />
+            </TouchableOpacity> */}
 
             {/* ── Bottom info panel ── */}
             {showPanel && (
@@ -406,7 +451,7 @@ export default function MapScreen({ route, navigation }: Props) {
                             <Text style={styles.panelRowTitle}>Your Location</Text>
                             <Text style={styles.panelRowSub}>
                                 {userLocation
-                                    ? `${userLocation.latitude.toFixed(5)}, ${userLocation.longitude.toFixed(5)}`
+                                    ? `Unknown Location: ${userLocation.latitude.toFixed(5)}, ${userLocation.longitude.toFixed(5)}`
                                     : 'Acquiring...'}
                             </Text>
                         </View>
@@ -424,16 +469,18 @@ export default function MapScreen({ route, navigation }: Props) {
                             <Text style={[styles.panelActionText, { color: categoryColor }]}>Directions</Text>
                         </TouchableOpacity>
                         <TouchableOpacity style={styles.panelActionBtn} onPress={handleFitAll}>
-                            <Icon name="fit-screen" size={18} color="#94a3b8" />
+                            <Icon name="fit-screen" size={18} color={colors.textSecondary} />
                             <Text style={styles.panelActionText}>Fit All</Text>
                         </TouchableOpacity>
-                        <TouchableOpacity
-                            style={styles.panelActionBtn}
-                            onPress={() => call911()}
-                        >
-                            <Icon name="phone" size={18} color="#ef4444" />
-                            <Text style={[styles.panelActionText, { color: '#ef4444' }]}>Call 911</Text>
-                        </TouchableOpacity>
+                    </View>
+                    <View style={styles.panelCall911}>
+                        <HoldButton
+                            label="CALL 911"
+                            icon="phone"
+                            color="#ef4444"
+                            width={width - 32}
+                            onComplete={() => call911()}
+                        />
                     </View>
                 </View>
             )}
@@ -444,6 +491,11 @@ export default function MapScreen({ route, navigation }: Props) {
 // ── Styles ─────────────────────────────────────────────
 
 function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext').useTheme>['colors']) {
+    const glassBase = colors.isDark ? 'rgba(10,15,26,' : 'rgba(248,250,252,';
+    const overlayBorder = colors.isDark ? 'rgba(255,255,255,0.07)' : colors.border;
+    const controlBg = colors.isDark ? 'rgba(10,15,26,0.85)' : 'rgba(248,250,252,0.92)';
+    const controlBorder = colors.isDark ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.08)';
+
     return StyleSheet.create({
     container: {
         flex: 1,
@@ -462,7 +514,7 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         paddingTop: 54,
         paddingHorizontal: 16,
         paddingBottom: 14,
-        backgroundColor: 'rgba(10,15,26,0.9)',
+        backgroundColor: `${glassBase}0.92)`,
         borderBottomWidth: 1,
         zIndex: 10,
     },
@@ -497,9 +549,10 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         letterSpacing: 1,
     },
     incidentIdText: {
-        fontSize: 10,
+        fontSize: 11,
         color: colors.textMuted,
         fontFamily: 'monospace',
+        fontWeight: '700'
     },
 
     // Floating controls (right)
@@ -514,14 +567,14 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         width: 44,
         height: 44,
         borderRadius: 22,
-        backgroundColor: 'rgba(10,15,26,0.85)',
+        backgroundColor: controlBg,
         alignItems: 'center',
         justifyContent: 'center',
         borderWidth: 1,
-        borderColor: 'rgba(255,255,255,0.1)',
+        borderColor: controlBorder,
         shadowColor: '#000',
         shadowOffset: { width: 0, height: 2 },
-        shadowOpacity: 0.4,
+        shadowOpacity: colors.isDark ? 0.4 : 0.12,
         shadowRadius: 4,
         elevation: 4,
     },
@@ -534,24 +587,24 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         flexDirection: 'row',
         alignItems: 'center',
         gap: 6,
-        backgroundColor: 'rgba(10,15,26,0.85)',
+        backgroundColor: controlBg,
         paddingHorizontal: 12,
         paddingVertical: 8,
         borderRadius: 20,
         borderWidth: 1,
-        borderColor: 'rgba(16,185,129,0.3)',
+        borderColor: `${colors.accentGreen}4D`,
         zIndex: 10,
     },
     gpsDot: {
         width: 6,
         height: 6,
         borderRadius: 3,
-        backgroundColor: '#10b981',
+        backgroundColor: colors.accentGreen,
     },
     gpsPillText: {
         fontSize: 11,
         fontWeight: '700',
-        color: '#10b981',
+        color: colors.accentGreen,
         letterSpacing: 0.3,
     },
 
@@ -562,12 +615,12 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         width: 40,
         height: 24,
         borderRadius: 12,
-        backgroundColor: 'rgba(30,41,59,0.9)',
+        backgroundColor: controlBg,
         alignItems: 'center',
         justifyContent: 'center',
         zIndex: 11,
         borderWidth: 1,
-        borderColor: 'rgba(255,255,255,0.08)',
+        borderColor: overlayBorder,
     },
 
     // Bottom panel
@@ -576,11 +629,11 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         bottom: 0,
         left: 0,
         right: 0,
-        backgroundColor: 'rgba(10,15,26,0.96)',
+        backgroundColor: `${glassBase}0.97)`,
         borderTopLeftRadius: 24,
         borderTopRightRadius: 24,
         borderTopWidth: 1,
-        borderColor: 'rgba(255,255,255,0.07)',
+        borderColor: overlayBorder,
         paddingTop: 16,
         paddingBottom: 36,
         paddingHorizontal: 16,
@@ -594,7 +647,7 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
     },
     panelRowBorder: {
         borderTopWidth: 1,
-        borderTopColor: 'rgba(255,255,255,0.06)',
+        borderTopColor: colors.borderSubtle,
     },
     panelIconWrap: {
         width: 38,
@@ -618,7 +671,7 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         width: 34,
         height: 34,
         borderRadius: 17,
-        backgroundColor: '#10b98115',
+        backgroundColor: `${colors.accentGreen}15`,
         alignItems: 'center',
         justifyContent: 'center',
     },
@@ -629,7 +682,7 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         gap: 8,
         marginTop: 14,
         borderTopWidth: 1,
-        borderTopColor: 'rgba(255,255,255,0.06)',
+        borderTopColor: colors.borderSubtle,
         paddingTop: 14,
     },
     panelActionBtn: {
@@ -640,14 +693,17 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         gap: 6,
         paddingVertical: 12,
         borderRadius: 12,
-        backgroundColor: 'rgba(255,255,255,0.04)',
+        backgroundColor: colors.isDark ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)',
         borderWidth: 1,
-        borderColor: 'rgba(255,255,255,0.08)',
+        borderColor: colors.border,
     },
     panelActionText: {
         fontSize: 12,
         fontWeight: '700',
         color: colors.textSecondary,
+    },
+    panelCall911: {
+        marginTop: 10,
     },
 
     // Map markers
@@ -665,29 +721,55 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         shadowRadius: 6,
         elevation: 8,
     },
-    userPulseRing: {
-        position: 'absolute',
-        width: 32,
-        height: 32,
-        borderRadius: 16,
-        backgroundColor: 'rgba(16,185,129,0.2)',
-        borderWidth: 1.5,
-        borderColor: 'rgba(16,185,129,0.6)',
-        alignSelf: 'center',
+    userMarkerContainer: {
+        alignItems: 'center',
+        width: 56,
     },
-    userDot: {
-        width: 16,
-        height: 16,
-        borderRadius: 8,
-        backgroundColor: '#10b981',
-        borderWidth: 2.5,
-        borderColor: '#fff',
-        shadowColor: '#10b981',
-        shadowOffset: { width: 0, height: 0 },
-        shadowOpacity: 0.8,
-        shadowRadius: 6,
-        elevation: 6,
-        zIndex: 1
+    userAvatarCircle: {
+        width: 44,
+        height: 44,
+        borderRadius: 22,
+        backgroundColor: '#ffffff',
+        alignItems: 'center',
+        justifyContent: 'center',
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.35,
+        shadowRadius: 4,
+        elevation: 5,
+    },
+    userAvatarInner: {
+        width: 36,
+        height: 36,
+        borderRadius: 18,
+        backgroundColor: colors.accentGreen,
+        alignItems: 'center',
+        justifyContent: 'center',
+        overflow: 'hidden',
+    },
+    userAvatarImage: {
+        width: 36,
+        height: 36,
+        borderRadius: 18,
+    },
+    userAvatarInitial: {
+        fontSize: 16,
+        fontWeight: '800',
+        color: '#ffffff',
+        letterSpacing: 0.5,
+    },
+    userMarkerLine: {
+        width: 2,
+        height: 10,
+        backgroundColor: `${colors.accentGreen}80`,
+    },
+    userFloorDot: {
+        width: 10,
+        height: 10,
+        borderRadius: 5,
+        backgroundColor: colors.accentGreen,
+        borderWidth: 2,
+        borderColor: '#ffffff',
     },
 });
 }

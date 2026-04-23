@@ -294,7 +294,7 @@ export default function SettingsScreen({ navigation }: Props) {
                         </View>
 
                         {/* Refresh button */}
-                        {/* <TouchableOpacity
+                        <TouchableOpacity
                             onPress={() => {
                                 setImageError(false);
                                 setProfileLoading(true);
@@ -309,7 +309,7 @@ export default function SettingsScreen({ navigation }: Props) {
                             hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                         >
                             <Icon name="refresh" size={20} color={colors.textMuted} />
-                        </TouchableOpacity> */}
+                        </TouchableOpacity>
                     </View>
                 </View>
 
@@ -656,7 +656,7 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             marginTop: 32,
             paddingVertical: 16,
             borderRadius: 14,
-            backgroundColor: `${colors.accentRed}15`,
+            backgroundColor: `${colors.accentRed}30`,
             borderWidth: 1,
             borderColor: `${colors.accentRed}30`,
         },

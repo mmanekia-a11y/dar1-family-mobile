@@ -7,24 +7,29 @@ import {
     StatusBar,
     Animated,
     Vibration,
-    ScrollView,
-    PanResponder,
     Platform,
     PermissionsAndroid,
     Modal,
+    Dimensions,
+    Image,
 } from 'react-native';
+import { api } from '../utils/apiClient';
 import { useAuth } from '../contexts/AuthContext';
 import Geolocation from '@react-native-community/geolocation';
 import Icon from 'react-native-vector-icons/MaterialIcons';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { getFallDetector, type FallDetectionEvent } from '../utils/FallDetection';
 import { triggerSOS } from '../utils/sosApi';
+import { call911 } from '../utils/emergencyCall';
 import { EmergencyIntentEmitter } from '../modules/EmergencyIntentModule';
 import { useWatchBridge } from '../utils/useWatchBridge';
-import { getBackgroundListener } from '../utils/BackgroundListener';
-import MapView, { PROVIDER_DEFAULT } from 'react-native-maps';
+import MapView, { Marker, Circle, PROVIDER_DEFAULT, PROVIDER_GOOGLE } from 'react-native-maps';
 import Config from 'react-native-config';
 import { useTheme } from '../contexts/ThemeContext';
+import HoldButton from '../components/HoldButton';
+
+const { width: SCREEN_WIDTH } = Dimensions.get('window');
+const SLIDER_WIDTH = Math.floor((SCREEN_WIDTH - 40 - 8) / 2);
 
 // ── Types ──────────────────────────────────────────────
 
@@ -39,15 +44,16 @@ type LoneWorkerCategory = {
 
 type RootStackParamList = {
     LoneWorker: undefined;
-    ShiftMode: { sessionId: string | null; checkInInterval: number };
+    ShiftMode: { sessionId: string | null; checkInInterval: number; locationOverride?: string; locationOverrideCoords?: { lat: number; lng: number } };
     Settings: undefined;
-    EmergencyActive: { sessionId: string | null };
+    EmergencyActive: { sessionId: string | null; locationOverride?: string };
     Timeline: {
         category: string | null;
         incidentId: string;
         incidentNumber: string;
         initialTimeline: any[];
         triggerSource?: 'immediate' | 'slider';
+        locationOverride?: string;
     };
 };
 
@@ -55,8 +61,7 @@ type Props = {
     navigation: NativeStackNavigationProp<RootStackParamList, 'LoneWorker'>;
 };
 
-const RING_SIZE = 220;
-const RING_RADIUS = RING_SIZE / 2;
+
 
 // ── Component ──────────────────────────────────────────
 
@@ -66,6 +71,24 @@ export default function LoneWorkerScreen({ navigation }: Props) {
     const { colors, mode } = useTheme();
     const styles = useMemo(() => makeStyles(colors), [colors]);
 
+    // ── Avatar ────────────────────────────────────────────
+    const [avatarUri, setAvatarUri] = useState<string | null>(null);
+    const [avatarError, setAvatarError] = useState(false);
+
+    useEffect(() => {
+        api.get<any>('/users/me').then(res => {
+            const data = (res as any)?.data ?? res;
+            const raw = data?.profile_picture || data?.profile_picture_url || data?.avatar_url || data?.photo_url || null;
+            if (!raw) return;
+            if (raw.startsWith('http://') || raw.startsWith('https://') || raw.startsWith('data:')) {
+                setAvatarUri(raw);
+            } else {
+                const mime = raw.startsWith('/9j/') ? 'image/jpeg' : 'image/png';
+                setAvatarUri(`data:${mime};base64,${raw}`);
+            }
+        }).catch(() => {});
+    }, []);
+
     // ── State ─────────────────────────────────────────────
     const [status, setStatus] = useState<'OK' | 'CHECK_IN_DUE' | 'ALERT'>('OK');
     const [panicActive, setPanicActive] = useState(false);
@@ -74,8 +97,31 @@ export default function LoneWorkerScreen({ navigation }: Props) {
 
     const [locationLabel, setLocationLabel] = useState<string>('Locating…');
     const [locationOverride, setLocationOverride] = useState<string | null>(null);
+    const locationOverrideRef = useRef<boolean>(false);
+    const locationOverrideLabelRef = useRef<string | null>(null);
+    const overrideCoordRef = useRef<{ lat: number; lng: number } | null>(null);
+    const geocodeDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const [showLocationPicker, setShowLocationPicker] = useState(false);
     const [pickerRegion, setPickerRegion] = useState<{ latitude: number; longitude: number; latitudeDelta: number; longitudeDelta: number } | null>(null);
+
+    // Live map location state
+    const [mapLocation, setMapLocation] = useState<{ latitude: number; longitude: number } | null>(null);
+    const mapRef = useRef<MapView>(null);
+
+    // Custom Marker Expansion State
+    const [markerExpanded, setMarkerExpanded] = useState(false);
+    const markerExpandAnim = useRef(new Animated.Value(0)).current;
+
+    const toggleMarkerExpand = useCallback(() => {
+        const toValue = markerExpanded ? 0 : 1;
+        Animated.spring(markerExpandAnim, {
+            toValue,
+            stiffness: 260,
+            damping: 20,
+            useNativeDriver: true,
+        }).start();
+        setMarkerExpanded(!markerExpanded);
+    }, [markerExpanded, markerExpandAnim]);
 
     // Fall detection state
     const [fallDetectionStatus, setFallDetectionStatus] = useState<string>('monitoring');
@@ -89,65 +135,6 @@ export default function LoneWorkerScreen({ navigation }: Props) {
     const panicTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const latestLocationRef = useRef<{ lat: number; lng: number; accuracy: number | undefined } | null>(null);
     const shiftStartRef = useRef(new Date());
-
-    // ── SOS hold-to-trigger ───────────────────────────────
-    const HOLD_DURATION = 1800;
-    const sosHoldAnim = useRef(new Animated.Value(0)).current;
-    const sosHoldRef = useRef<Animated.CompositeAnimation | null>(null);
-    const sosHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-    const startSosHold = useCallback(() => {
-        if (status === 'ALERT' || panicActive) return;
-        sosHoldAnim.setValue(0);
-        sosHoldRef.current = Animated.timing(sosHoldAnim, {
-            toValue: 1,
-            duration: HOLD_DURATION,
-            useNativeDriver: false,
-        });
-        sosHoldRef.current.start(({ finished }) => {
-            if (finished) handleImmediatePanic();
-        });
-    }, [sosHoldAnim, status, panicActive]);
-
-    const cancelSosHold = useCallback(() => {
-        sosHoldRef.current?.stop();
-        if (sosHoldTimerRef.current) clearTimeout(sosHoldTimerRef.current);
-        Animated.timing(sosHoldAnim, {
-            toValue: 0,
-            duration: 200,
-            useNativeDriver: false,
-        }).start();
-    }, [sosHoldAnim]);
-
-    // ── Call 911 slider ───────────────────────────────────
-    const SLIDER_WIDTH = 280;
-    const THUMB_SIZE = 52;
-    const MAX_DRAG = SLIDER_WIDTH - THUMB_SIZE - 8;
-    const sliderX = useRef(new Animated.Value(0)).current;
-    const sliderDragging = useRef(false);
-
-    const sliderPanResponder = useRef(
-        PanResponder.create({
-            onStartShouldSetPanResponder: () => true,
-            onMoveShouldSetPanResponder: () => true,
-            onPanResponderGrant: () => { sliderDragging.current = true; },
-            onPanResponderMove: (_, gs) => {
-                const clamped = Math.max(0, Math.min(gs.dx, MAX_DRAG));
-                sliderX.setValue(clamped);
-            },
-            onPanResponderRelease: (_, gs) => {
-                sliderDragging.current = false;
-                if (gs.dx >= MAX_DRAG * 0.85) {
-                    handlePanic();
-                }
-                Animated.spring(sliderX, { toValue: 0, useNativeDriver: false, bounciness: 8 }).start();
-            },
-            onPanResponderTerminate: () => {
-                sliderDragging.current = false;
-                Animated.spring(sliderX, { toValue: 0, useNativeDriver: false, bounciness: 8 }).start();
-            },
-        })
-    ).current;
 
     // Shockwave animations
     const wave1 = useRef(new Animated.Value(0)).current;
@@ -211,6 +198,7 @@ export default function LoneWorkerScreen({ navigation }: Props) {
             (pos) => {
                 const { latitude, longitude, accuracy } = pos.coords;
                 latestLocationRef.current = { lat: latitude, lng: longitude, accuracy };
+                setMapLocation({ latitude, longitude });
                 reverseGeocode(latitude, longitude);
             },
             (err) => console.warn('[Location] Initial fix failed:', err.message),
@@ -221,11 +209,29 @@ export default function LoneWorkerScreen({ navigation }: Props) {
             (position) => {
                 const { latitude, longitude } = position.coords;
                 latestLocationRef.current = { lat: latitude, lng: longitude, accuracy: position.coords.accuracy };
+                // Don't override manual location selection
+                if (!locationOverrideRef.current) {
+                    setMapLocation({ latitude, longitude });
+                    // Smoothly follow user on map
+                    mapRef.current?.animateToRegion(
+                        { latitude, longitude, latitudeDelta: 0.008, longitudeDelta: 0.008 },
+                        800
+                    );
+                    // Show "Moving" immediately, then geocode once movement stops
+                    setLocationLabel('Moving');
+                    if (geocodeDebounceRef.current) clearTimeout(geocodeDebounceRef.current);
+                    geocodeDebounceRef.current = setTimeout(() => {
+                        void reverseGeocode(latitude, longitude);
+                    }, 3000);
+                }
             },
             (error) => console.log('[Location] Error:', error.message),
             { enableHighAccuracy: true, distanceFilter: 10, interval: 5000, fastestInterval: 2000 }
         );
-        return () => Geolocation.clearWatch(watchId);
+        return () => {
+            Geolocation.clearWatch(watchId);
+            if (geocodeDebounceRef.current) clearTimeout(geocodeDebounceRef.current);
+        };
     }, []);
 
     // ── Fall Detection ───────────────────────────────────
@@ -308,9 +314,9 @@ export default function LoneWorkerScreen({ navigation }: Props) {
         setShowFallAlert(false);
         setStatus('ALERT');
         Vibration.vibrate([0, 500, 200, 500]);
-        const loc = latestLocationRef.current
+        const loc = overrideCoordRef.current ?? (latestLocationRef.current
             ? { lat: latestLocationRef.current.lat, lng: latestLocationRef.current.lng }
-            : null;
+            : null);
         triggerSOS(sessionIdRef.current, loc).then(result => {
             if (!result) return;
             navigation.navigate('Timeline', {
@@ -319,6 +325,7 @@ export default function LoneWorkerScreen({ navigation }: Props) {
                 incidentNumber: result.incident_number,
                 initialTimeline: [],
                 triggerSource: 'immediate',
+                locationOverride: locationOverrideLabelRef.current ?? undefined,
             });
         });
     }, [navigation, status]);
@@ -327,9 +334,9 @@ export default function LoneWorkerScreen({ navigation }: Props) {
         if (status === 'ALERT' || panicActive) return;
         setStatus('ALERT');
         Vibration.vibrate([0, 500, 200, 500]);
-        const loc = latestLocationRef.current
+        const loc = overrideCoordRef.current ?? (latestLocationRef.current
             ? { lat: latestLocationRef.current.lat, lng: latestLocationRef.current.lng }
-            : null;
+            : null);
         triggerSOS(sessionIdRef.current, loc).then(result => {
             if (!result) return;
             navigation.navigate('Timeline', {
@@ -338,6 +345,7 @@ export default function LoneWorkerScreen({ navigation }: Props) {
                 incidentNumber: result.incident_number,
                 initialTimeline: [],
                 triggerSource: 'immediate',
+                locationOverride: locationOverrideLabelRef.current ?? undefined,
             });
         });
     }, [navigation, status, panicActive]);
@@ -348,7 +356,6 @@ export default function LoneWorkerScreen({ navigation }: Props) {
         setPanicActive(true);
         setPanicCountdown(3);
         setSelectedCategory(null);
-        sliderX.setValue(0);
         Vibration.vibrate([0, 200, 100, 200, 100, 200]);
         let count = 3;
         panicTimerRef.current = setInterval(() => {
@@ -360,7 +367,7 @@ export default function LoneWorkerScreen({ navigation }: Props) {
                 // Mark ALERT here so the slider can't re-trigger while on the SOS screen.
                 // The focus listener resets this when the user returns to LoneWorker.
                 setStatus('ALERT');
-                navigation.navigate('EmergencyActive', { sessionId: sessionIdRef.current });
+                navigation.navigate('EmergencyActive', { sessionId: sessionIdRef.current, locationOverride: locationOverrideLabelRef.current ?? undefined });
             }
         }, 1000);
     }, [navigation, status, panicActive]);
@@ -376,9 +383,7 @@ export default function LoneWorkerScreen({ navigation }: Props) {
         setPanicActive(false);
         setPanicCountdown(3);
         setSelectedCategory(null);
-        sosHoldAnim.setValue(0);
-        sliderX.setValue(0);
-    }, [sosHoldAnim]);
+    }, []);
 
     const cancelFallAlert = useCallback(() => {
         const detector = getFallDetector();
@@ -391,6 +396,8 @@ export default function LoneWorkerScreen({ navigation }: Props) {
         navigation.navigate('ShiftMode', {
             sessionId: sessionIdRef.current,
             checkInInterval: 5 * 60,
+            locationOverride: locationOverrideLabelRef.current ?? undefined,
+            locationOverrideCoords: overrideCoordRef.current ?? undefined,
         });
     }, [navigation]);
 
@@ -406,8 +413,8 @@ export default function LoneWorkerScreen({ navigation }: Props) {
     if (showFallAlert) {
         const fallColor = '#f97316';
         return (
-            <View style={[styles.container, { backgroundColor: '#0e0500' }]}>
-                <StatusBar barStyle="light-content" />
+            <View style={[styles.container, { backgroundColor: colors.bgSecondary }]}>
+                <StatusBar barStyle={colors.statusBar} />
                 <View style={styles.overlayContainer}>
                     {[fallWave1, fallWave2].map((anim, i) => (
                         <Animated.View
@@ -453,8 +460,8 @@ export default function LoneWorkerScreen({ navigation }: Props) {
         const alertSubtitle = isSpecific ? selectedCategory!.subtitle : 'Alerting monitoring center';
 
         return (
-            <View style={[styles.container, { backgroundColor: '#080000' }]}>
-                <StatusBar barStyle="light-content" />
+            <View style={[styles.container, { backgroundColor: colors.bg }]}>
+                <StatusBar barStyle={colors.statusBar} />
                 <View style={styles.overlayContainer}>
                     {[wave1, wave2, wave3].map((anim, i) => (
                         <Animated.View
@@ -485,533 +492,527 @@ export default function LoneWorkerScreen({ navigation }: Props) {
 
     // ── Main Screen ────────────────────────────────────────
 
+    const initialMapRegion = mapLocation
+        ? { ...mapLocation, latitudeDelta: 0.008, longitudeDelta: 0.008 }
+        : { latitude: 29.7604, longitude: -95.3698, latitudeDelta: 0.04, longitudeDelta: 0.04 };
+
     return (
         <View style={styles.container}>
-            <StatusBar barStyle={colors.statusBar} />
+            <StatusBar translucent backgroundColor="transparent" barStyle={colors.statusBar} />
 
-            {/* ── Top Bar ── */}
-            <View style={styles.topBar}>
-                <View style={styles.topBarLeft}>
-                    <Icon name="shield" size={18} color={colors.text} />
-                    <Text style={styles.topBarLogo}>Shield</Text>
-                </View>
-                <TouchableOpacity onPress={() => navigation.navigate('Settings')} style={styles.avatarBtn}>
-                    <Icon name="settings" size={22} color="#64748b" />
-                </TouchableOpacity>
-            </View>
-
-            <ScrollView
-                style={{ flex: 1 }}
-                contentContainerStyle={styles.scrollContent}
-                showsVerticalScrollIndicator={false}
+            {/* ── Full-Screen Live Map Background ── */}
+            <MapView
+                ref={mapRef}
+                style={StyleSheet.absoluteFillObject}
+                provider={PROVIDER_GOOGLE}
+                customMapStyle={mode === 'dark' ? DARK_MAP_STYLE : LIGHT_MAP_STYLE}
+                initialRegion={initialMapRegion}
+                showsUserLocation={false}
+                showsMyLocationButton={false}
+                showsCompass={false}
+                showsTraffic={false}
             >
-                {/* ── Emergency Active Banner ── */}
-                {/* {activeIncidentId && (
-                    <TouchableOpacity
-                        style={styles.emergencyBanner}
-                        onPress={() => navigateToChat(activeIncidentId, 'generic')}
-                        activeOpacity={0.8}
-                    >
-                        <Icon name="warning" size={18} color="#fff" />
-                        <Text style={styles.emergencyBannerTitle} numberOfLines={1}>
-                            {latestMessage || 'EMERGENCY ACTIVE — TAP TO OPEN'}
-                        </Text>
-                        <Icon name="chevron-right" size={18} color="#ffffff80" />
-                    </TouchableOpacity>
-                )} */}
-
-                {/* ── Identity + Status Row ── */}
-                <View style={styles.identitySection}>
-                    <View style={styles.identityTop}>
-                        <View style={styles.identityNameBlock}>
-                            <Text style={styles.identityName}>{userName}</Text>
-                            <View style={styles.identityStatusRow}>
-                                <View style={[styles.statusDot, { backgroundColor: getStatusColor() }]} />
-                                <Text style={[styles.identityStatusText, { color: getStatusColor() }]}>
-                                    {status === 'OK' ? 'PROTECTED' : status === 'CHECK_IN_DUE' ? 'CHECK IN NOW' : 'EMERGENCY'}
-                                </Text>
-                            </View>
-                        </View>
-
-                    </View>
-                    <View style={styles.locationRow}>
-                        <Icon name="location-on" size={13} color="#f59e0b" />
-                        <Text style={styles.locationText} numberOfLines={1}>
-                            {(locationOverride || locationLabel).toUpperCase()}
-                        </Text>
-                        <TouchableOpacity
-                            style={styles.adjustLocationBtn}
-                            onPress={() => {
-                                const loc = latestLocationRef.current;
-                                setPickerRegion(loc ? {
-                                    latitude: loc.lat, longitude: loc.lng,
-                                    latitudeDelta: 0.008, longitudeDelta: 0.008,
-                                } : { latitude: 29.7604, longitude: -95.3698, latitudeDelta: 0.008, longitudeDelta: 0.008 });
-                                setShowLocationPicker(true);
-                            }}
-                            activeOpacity={0.8}
+                {mapLocation && (
+                    <>
+                        <Circle
+                            center={mapLocation}
+                            radius={120}
+                            fillColor="rgba(16,185,129,0.10)"
+                            strokeColor="rgba(16,185,129,0.35)"
+                            strokeWidth={1.5}
+                        />
+                        <Marker
+                            key={locationOverride ?? 'gps'}
+                            coordinate={mapLocation}
+                            anchor={{ x: 0.5, y: 0.6 }}
+                            onPress={toggleMarkerExpand}
                         >
-                            <Icon name="my-location" size={13} color="#f59e0b" />
-                            <Text style={styles.adjustLocationText}>Fix</Text>
+                            <View style={styles.mapMarkerContainer}>
+                                <Animated.View style={[styles.mapMarkerLine, {
+                                    opacity: markerExpandAnim,
+                                }]} />
+                                <Animated.View style={[styles.mapAvatarCircle, {
+                                    transform: [{ translateY: markerExpandAnim.interpolate({ inputRange: [0, 1], outputRange: [36, 0] }) }]
+                                }]}>
+                                    <View style={styles.mapAvatarInner}>
+                                        {avatarUri && !avatarError ? (
+                                            <Image
+                                                source={{ uri: avatarUri }}
+                                                style={styles.mapAvatarImage}
+                                                onError={() => setAvatarError(true)}
+                                            />
+                                        ) : (
+                                            <Text style={styles.mapAvatarInitial}>{userName.charAt(0).toUpperCase()}</Text>
+                                        )}
+                                    </View>
+                                </Animated.View>
+                                <Animated.View style={[styles.mapFloorDot, {
+                                    opacity: markerExpandAnim,
+                                    transform: [{ scale: markerExpandAnim.interpolate({ inputRange: [0, 1], outputRange: [0.01, 1] }) }]
+                                }]} />
+                            </View>
+                        </Marker>
+                    </>
+                )}
+            </MapView>
+
+            {/* ── Location Picker Modal ── */}
+            <Modal visible={showLocationPicker} animationType="slide" onRequestClose={() => setShowLocationPicker(false)}>
+                <View style={styles.pickerContainer}>
+                    <View style={styles.pickerHeader}>
+                        <TouchableOpacity onPress={() => setShowLocationPicker(false)} style={styles.pickerHeaderBtn}>
+                            <Icon name="close" size={24} color="#94a3b8" />
+                        </TouchableOpacity>
+                        <Text style={styles.pickerTitle}>Adjust Your Location</Text>
+                        <View style={{ width: 40 }} />
+                    </View>
+                    <Text style={styles.pickerHint}>Drag the map to position the pin on your exact location</Text>
+                    <View style={styles.pickerMapWrap}>
+                        {pickerRegion && (
+                            <MapView
+                                provider={PROVIDER_DEFAULT}
+                                style={{ flex: 1 }}
+                                userInterfaceStyle={mode === 'dark' ? 'dark' : 'light'}
+                                initialRegion={pickerRegion}
+                                onRegionChangeComplete={(region: any) => setPickerRegion(region)}
+                                showsUserLocation
+                            />
+                        )}
+                        <View pointerEvents="none" style={styles.pickerPin}>
+                            <Icon name="location-on" size={40} color="#ef4444" />
+                            <View style={styles.pickerPinShadow} />
+                        </View>
+                    </View>
+                    <View style={styles.pickerFooter}>
+                        <TouchableOpacity
+                            style={styles.pickerConfirmBtn}
+                            activeOpacity={0.85}
+                            onPress={async () => {
+                                if (!pickerRegion) return;
+                                try {
+                                    const GOOGLE_API_KEY = Config.GOOGLE_MAPS_API_KEY;
+                                    const res = await fetch(
+                                        `https://maps.googleapis.com/maps/api/geocode/json?latlng=${pickerRegion.latitude},${pickerRegion.longitude}&key=${GOOGLE_API_KEY}`
+                                    );
+                                    if (!res.ok) throw new Error('Google Maps Geocoding rate limited');
+                                    const data = await res.json();
+
+                                    if (data.status !== 'OK' || !data.results || data.results.length === 0) {
+                                        throw new Error(`Google Maps Geocoding failed: ${data.status}`);
+                                    }
+
+                                    const label = data.results[0].formatted_address.split(',').slice(0, 3).join(',').trim();
+                                    setLocationOverride(label);
+                                    locationOverrideLabelRef.current = label;
+                                } catch (e) {
+                                    setLocationOverride('Custom location');
+                                    locationOverrideLabelRef.current = 'Custom location';
+                                    console.log("Custom location set", e)
+                                }
+                                locationOverrideRef.current = true;
+                                overrideCoordRef.current = { lat: pickerRegion.latitude, lng: pickerRegion.longitude };
+                                setMapLocation({ latitude: pickerRegion.latitude, longitude: pickerRegion.longitude });
+                                mapRef.current?.animateToRegion(
+                                    { ...pickerRegion, latitudeDelta: 0.008, longitudeDelta: 0.008 },
+                                    800
+                                );
+                                setShowLocationPicker(false);
+                            }}
+                        >
+                            <Icon name="check" size={20} color="#fff" />
+                            <Text style={styles.pickerConfirmText}>Confirm Location</Text>
                         </TouchableOpacity>
                     </View>
                 </View>
+            </Modal>
 
-                {/* ── Location Picker Modal ── */}
-                <Modal visible={showLocationPicker} animationType="slide" onRequestClose={() => setShowLocationPicker(false)}>
-                    <View style={styles.pickerContainer}>
-                        <View style={styles.pickerHeader}>
-                            <TouchableOpacity onPress={() => setShowLocationPicker(false)} style={styles.pickerHeaderBtn}>
-                                <Icon name="close" size={24} color="#94a3b8" />
-                            </TouchableOpacity>
-                            <Text style={styles.pickerTitle}>Adjust Your Location</Text>
-                            <View style={{ width: 40 }} />
-                        </View>
-                        <Text style={styles.pickerHint}>Drag the map to position the pin on your exact location</Text>
-                        <View style={styles.pickerMapWrap}>
-                            {pickerRegion && (
-                                <MapView
-                                    provider={PROVIDER_DEFAULT}
-                                    style={{ flex: 1 }}
-                                    userInterfaceStyle={mode === 'dark' ? 'dark' : 'light'}
-                                    initialRegion={pickerRegion}
-                                    onRegionChangeComplete={(region: any) => setPickerRegion(region)}
-                                    showsUserLocation
-                                />
-                            )}
-                            <View pointerEvents="none" style={styles.pickerPin}>
-                                <Icon name="location-on" size={40} color="#ef4444" />
-                                <View style={styles.pickerPinShadow} />
-                            </View>
-                        </View>
-                        <View style={styles.pickerFooter}>
-                            <TouchableOpacity
-                                style={styles.pickerConfirmBtn}
-                                activeOpacity={0.85}
-                                onPress={async () => {
-                                    if (!pickerRegion) return;
-                                    try {
-                                        const GOOGLE_API_KEY = Config.GOOGLE_MAPS_API_KEY;
-                                        const res = await fetch(
-                                            `https://maps.googleapis.com/maps/api/geocode/json?latlng=${pickerRegion.latitude},${pickerRegion.longitude}&key=${GOOGLE_API_KEY}`
-                                        );
-                                        if (!res.ok) throw new Error('Google Maps Geocoding rate limited');
-                                        const data = await res.json();
-
-                                        if (data.status !== 'OK' || !data.results || data.results.length === 0) {
-                                            throw new Error(`Google Maps Geocoding failed: ${data.status}`);
-                                        }
-
-                                        const label = data.results[0].formatted_address.split(',').slice(0, 3).join(',').trim();
-                                        setLocationOverride(label);
-                                    } catch (e) {
-                                        setLocationOverride('Custom location');
-                                        console.log("Custom location set", e)
-                                    }
-                                    setShowLocationPicker(false);
-                                }}
-                            >
-                                <Icon name="check" size={20} color="#fff" />
-                                <Text style={styles.pickerConfirmText}>Confirm Location</Text>
-                            </TouchableOpacity>
-                        </View>
+            {/* ── Top Bar (glass) ── */}
+            <View style={styles.topBar}>
+                <View style={styles.topBarRow}>
+                    <View style={styles.topBarLeft}>
+                        <Icon name="shield" size={18} color={colors.text} />
+                        <Text style={styles.topBarLogo}>Shield</Text>
                     </View>
-                </Modal>
-
-                {/* ── Monitoring Mode row ── */}
-                <View style={styles.quickActionsRow}>
-                    {/* Safe Mode Card */}
-                    <TouchableOpacity style={styles.safeModeTile} onPress={handleUnsafeToggle} activeOpacity={0.85}>
-                        <View style={styles.safeModeIconWrap}>
-                            <Icon name="visibility" size={24} color="#79AE6F" />
-                        </View>
-                        <View style={{ flex: 1 }}>
-                            <Text style={styles.safeModeTitle}>Enter Safe Mode</Text>
-                            <Text style={styles.safeModeSub}>Enable for high-risk tasks</Text>
-                        </View>
-                        <Icon name="chevron-right" size={24} color="#ffffff30" />
+                    <TouchableOpacity onPress={() => navigation.navigate('Settings')} style={styles.avatarBtn}>
+                        <Icon name="settings" size={22} color={colors.textMuted} />
                     </TouchableOpacity>
                 </View>
 
-                {/* ── SOS Button ── */}
-                <View style={styles.sosSection}>
-                    <View style={styles.sosButtonContainer}>
-                        <View style={styles.sosMaxRing} pointerEvents="none" />
-                        <Animated.View style={[{
-                            transform: [{ scale: sosHoldAnim.interpolate({ inputRange: [0, 1], outputRange: [1, 1.15] }) }]
-                        }, styles.sosGlowWrap]}>
-                            <TouchableOpacity
-                                style={styles.sosBigBtn}
-                                onPressIn={startSosHold}
-                                onPressOut={cancelSosHold}
-                                activeOpacity={0.9}
-                                delayLongPress={HOLD_DURATION}
-                            >
-                                <View style={styles.helpTextWrap}>
-                                    <Text style={styles.sosBigText}>URGENT HELP</Text>
-                                    <Text style={styles.sosBigHint}>Hold to activate</Text>
-                                </View>
-                            </TouchableOpacity>
-                        </Animated.View>
-                    </View>
+                <View style={styles.topBarDivider} />
 
-                    {/* <View style={styles.helpHintRow}>
-                        <Icon name="touch-app" size={12} color="#334155" />
-                        <Text style={styles.helpHintText}>Hold 2 seconds to trigger</Text>
-                    </View> */}
-                </View>
-
-                <View style={{ height: 20 }} />
-            </ScrollView >
-
-            {/* ── SOS Slider (fixed bottom) ── */}
-            <View style={styles.sliderBar} >
-                <View style={styles.sliderTrack}>
-                    <Animated.Text style={[styles.sliderLabel, {
-                        opacity: sliderX.interpolate({ inputRange: [0, MAX_DRAG * 0.5], outputRange: [1, 0] }),
-                    }]}>
-                        Slide for SOS
-                    </Animated.Text>
-                    <Icon name="emergency" size={20} color="#ef444460" style={styles.sliderEndIcon} />
-                    <Animated.View
-                        style={[styles.sliderThumb, { transform: [{ translateX: sliderX }] }]}
-                        {...sliderPanResponder.panHandlers}
+                <View style={styles.locationRow}>
+                    <Icon name="location-on" size={13} color={colors.isDark ? 'white' : 'black'} />
+                    <Text style={styles.locationText} numberOfLines={1}>
+                        {(locationOverride || locationLabel).toUpperCase()}
+                    </Text>
+                    <TouchableOpacity
+                        style={styles.editLocationBtn}
+                        onPress={() => {
+                            const loc = latestLocationRef.current;
+                            setPickerRegion(loc ? {
+                                latitude: loc.lat, longitude: loc.lng,
+                                latitudeDelta: 0.008, longitudeDelta: 0.008,
+                            } : { latitude: 29.7604, longitude: -95.3698, latitudeDelta: 0.008, longitudeDelta: 0.008 });
+                            setShowLocationPicker(true);
+                        }}
+                        activeOpacity={0.7}
                     >
-                        <Text style={{ color: '#fff', fontWeight: '700' }}>911</Text>
-                    </Animated.View>
+                        <Icon name="map" size={11} color={colors.isDark ? 'white' : 'black'} />
+                        <Text style={styles.editLocationText}>Edit</Text>
+                    </TouchableOpacity>
                 </View>
-            </View >
-        </View >
+            </View>
+
+            {/* ── Enter Safe Mode (below top bar) ── */}
+            <TouchableOpacity style={styles.safeModePill} onPress={handleUnsafeToggle} activeOpacity={0.85}>
+                <Icon name="visibility" size={14} color="#79AE6F" />
+                <Text style={styles.safeModePillText}>Enter Safe Mode</Text>
+            </TouchableOpacity>
+
+            {/* ── Bottom: Hold Buttons ── */}
+            <View style={styles.sliderBar}>
+                <View style={styles.sliderRow}>
+                    <HoldButton
+                        label="HELP"
+                        icon="pan-tool"
+                        color="#f97316"
+                        width={SLIDER_WIDTH}
+                        onComplete={handleImmediatePanic}
+                    />
+                    <HoldButton
+                        label="911"
+                        icon="phone"
+                        color="#ef4444"
+                        width={SLIDER_WIDTH}
+                        onComplete={handlePanic}
+                    />
+                </View>
+            </View>
+        </View>
     );
 }
 
 // ── Styles ─────────────────────────────────────────────
 
+const LIGHT_MAP_STYLE = [
+    { elementType: 'geometry', stylers: [{ color: '#f5f5f5' }] },
+    { elementType: 'labels.icon', stylers: [{ visibility: 'off' }] },
+    { elementType: 'labels.text.fill', stylers: [{ color: '#616161' }] },
+    { elementType: 'labels.text.stroke', stylers: [{ color: '#f5f5f5' }] },
+    { featureType: 'administrative.locality', elementType: 'labels.text.fill', stylers: [{ color: '#334155' }] },
+    { featureType: 'poi', elementType: 'labels.text.fill', stylers: [{ color: '#757575' }] },
+    { featureType: 'poi.park', elementType: 'geometry', stylers: [{ color: '#e5f5e0' }] },
+    { featureType: 'poi.park', elementType: 'labels.text.fill', stylers: [{ color: '#5a7a5a' }] },
+    { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#ffffff' }] },
+    { featureType: 'road.arterial', elementType: 'labels.text.fill', stylers: [{ color: '#757575' }] },
+    { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#dadada' }] },
+    { featureType: 'road.highway', elementType: 'labels.text.fill', stylers: [{ color: '#616161' }] },
+    { featureType: 'road.local', elementType: 'labels.text.fill', stylers: [{ color: '#9e9e9e' }] },
+    { featureType: 'transit.line', elementType: 'geometry', stylers: [{ color: '#e5e5e5' }] },
+    { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#bde0f0' }] },
+    { featureType: 'water', elementType: 'labels.text.fill', stylers: [{ color: '#4b7fa8' }] },
+];
+
+const DARK_MAP_STYLE = [
+    { elementType: 'geometry', stylers: [{ color: '#0d1117' }] },
+    { elementType: 'labels.icon', stylers: [{ visibility: 'off' }] },
+    { elementType: 'labels.text.fill', stylers: [{ color: '#4a5568' }] },
+    { elementType: 'labels.text.stroke', stylers: [{ color: '#0d1117' }] },
+    { featureType: 'administrative', elementType: 'geometry', stylers: [{ color: '#1a1f2e' }] },
+    { featureType: 'administrative.locality', elementType: 'labels.text.fill', stylers: [{ color: '#9ca3af' }] },
+    { featureType: 'poi', elementType: 'labels.text.fill', stylers: [{ color: '#374151' }] },
+    { featureType: 'poi.park', elementType: 'geometry', stylers: [{ color: '#0a190f' }] },
+    { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#1e293b' }] },
+    { featureType: 'road', elementType: 'geometry.stroke', stylers: [{ color: '#111827' }] },
+    { featureType: 'road', elementType: 'labels.text.fill', stylers: [{ color: '#475569' }] },
+    { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#2d3748' }] },
+    { featureType: 'road.highway', elementType: 'geometry.stroke', stylers: [{ color: '#1a202c' }] },
+    { featureType: 'road.highway', elementType: 'labels.text.fill', stylers: [{ color: '#6b7280' }] },
+    { featureType: 'transit', elementType: 'geometry', stylers: [{ color: '#111827' }] },
+    { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#070d18' }] },
+    { featureType: 'water', elementType: 'labels.text.fill', stylers: [{ color: '#1e3a5f' }] },
+];
+
 function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext').useTheme>['colors']) {
     return StyleSheet.create({
-    container: {
-        flex: 1,
-        backgroundColor: colors.bg,
-    },
+        container: {
+            flex: 1,
+            backgroundColor: colors.bg,
+        },
 
-    // Top bar
-    topBar: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        paddingTop: 58,
-        paddingHorizontal: 20,
-        paddingBottom: 12,
-    },
-    topBarLeft: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 8,
-    },
-    topBarLogo: {
-        fontSize: 18,
-        fontWeight: '700',
-        color: colors.text,
-    },
-    avatarBtn: {
-        padding: 2,
-    },
+        // ── Map user marker ──
+        mapMarkerContainer: {
+            alignItems: 'center',
+            width: 60,
+            height: 100, // Allow space for the avatar, connecting line, and base dot
+        },
+        mapFloorDot: {
+            position: 'absolute',
+            bottom: 30,
+            width: 14,
+            height: 14,
+            borderRadius: 7,
+            backgroundColor: '#10b981',
+            borderWidth: 2.5,
+            borderColor: '#ffffff',
+            zIndex: 2,
+        },
+        mapMarkerLine: {
+            position: 'absolute',
+            bottom: 30,
+            width: 2,
+            height: 30,
+            backgroundColor: 'rgba(16,185,129,0.3)',
+            zIndex: 1,
+        },
+        mapAvatarCircle: {
+            position: 'absolute',
+            top: 0,
+            width: 44,
+            height: 44,
+            borderRadius: 22,
+            backgroundColor: '#ffffff',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 3,
+        },
+        mapAvatarInner: {
+            width: 36,
+            height: 36,
+            borderRadius: 18,
+            backgroundColor: '#10b981',
+            alignItems: 'center',
+            justifyContent: 'center',
+            overflow: 'hidden',
+        },
+        mapAvatarImage: {
+            width: 36,
+            height: 36,
+            borderRadius: 18,
+        },
+        mapAvatarInitial: {
+            fontSize: 16,
+            fontWeight: '800',
+            color: '#ffffff',
+            letterSpacing: 0.5,
+        },
 
-    scrollContent: {
-        flexGrow: 1,
-        paddingBottom: 12,
-    },
+        // ── Top bar (glass) ──
+        topBar: {
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            right: 0,
+            flexDirection: 'column',
+            paddingTop: 58,
+            paddingHorizontal: 20,
+            paddingBottom: 14,
+            backgroundColor: colors.isDark ? 'rgba(7,11,20,0.85)' : 'rgba(248,250,252,0.92)',
+            borderBottomWidth: 1,
+            borderBottomColor: colors.isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.08)',
+            zIndex: 20,
+        },
+        topBarRow: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+        },
+        topBarDivider: {
+            height: 1,
+            backgroundColor: colors.isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)',
+            marginVertical: 12,
+        },
+        locationBlock: {
+            gap: 10,
+        },
+        editLocationBtn: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 3,
+            borderRadius: 10,
+            borderWidth: 0.6,
+            borderColor: 'orange', 
+            paddingHorizontal: 8,
+            paddingVertical: 3,
+        },
+        editLocationText: {
+            fontSize: 10,
+            fontWeight: '600',
+            color: colors.isDark ? 'white' : 'black', // amber-700 in light mode for proper contrast
+            letterSpacing: 0.3,
+        },
+        topBarLeft: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+        },
+        topBarLogo: {
+            fontSize: 18,
+            fontWeight: '800',
+            color: colors.text,
+            letterSpacing: 0.5,
+        },
+        avatarBtn: {
+            padding: 4,
+        },
 
-    // Emergency active banner
-    emergencyBanner: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        backgroundColor: '#ef4444',
-        marginHorizontal: 20,
-        marginBottom: 12,
-        padding: 12,
-        borderRadius: 12,
-        gap: 8,
-    },
-    emergencyBannerTitle: {
-        flex: 1,
-        color: '#fff',
-        fontWeight: '700',
-        fontSize: 13,
-    },
+        // ── Identity card (glass, absolute) ──
+        identityCard: {
+            position: 'absolute',
+            top: 130,
+            left: 16,
+            backgroundColor: colors.isDark ? 'rgba(7,11,20,0.82)' : 'rgba(255,255,255,0.92)',
+            borderRadius: 16,
+            borderWidth: 1,
+            borderColor: colors.isDark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.10)',
+            paddingHorizontal: 16,
+            paddingVertical: 14,
+            maxWidth: 220,
+            zIndex: 15,
+            shadowColor: '#000',
+            shadowOffset: { width: 0, height: 4 },
+            shadowOpacity: 0.5,
+            shadowRadius: 12,
+            elevation: 10,
+        },
+        identityName: {
+            fontSize: 20,
+            fontWeight: '800',
+            color: colors.text,
+            marginBottom: 4,
+        },
+        identityStatusRow: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            marginBottom: 8,
+        },
+        statusDot: {
+            width: 7,
+            height: 7,
+            borderRadius: 3.5,
+        },
+        identityStatusText: {
+            fontSize: 11,
+            fontWeight: '800',
+            letterSpacing: 1,
+        },
+        locationRow: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+            marginTop: 4,
+        },
+        locationText: {
+            fontSize: 11,
+            color: colors.isDark ? 'white' : 'black', // amber-700 in light mode for proper contrast
+            fontWeight: '600',
+            letterSpacing: 0.4,
+            flex: 1,
+        },
 
-    // Identity section — compact
-    identitySection: {
-        paddingHorizontal: 20,
-        marginBottom: 16,
-        marginTop: 4,
-    },
-    identityTop: {
-        flexDirection: 'row',
-        alignItems: 'flex-start',
-        justifyContent: 'space-between',
-    },
-    identityNameBlock: {
-        flex: 1,
-        gap: 4,
-    },
-    identityName: {
-        fontSize: 22,
-        fontWeight: '700',
-        color: colors.text,
-    },
-    identityStatusRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 6,
-    },
-    statusDot: {
-        width: 7,
-        height: 7,
-        borderRadius: 3.5,
-    },
-    identityStatusText: {
-        fontSize: 11,
-        fontWeight: '700',
-        letterSpacing: 0.8,
-    },
-    locationRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 5,
-        marginTop: 6,
-    },
-    locationText: {
-        fontSize: 11,
-        color: '#f59e0b',
-        fontWeight: '600',
-        letterSpacing: 0.5,
-        flex: 1,
-    },
-    adjustLocationBtn: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 5,
-        backgroundColor: '#f59e0b18',
-        borderWidth: 1,
-        borderColor: '#f59e0b40',
-        borderRadius: 8,
-        paddingHorizontal: 10,
-        paddingVertical: 5,
-    },
-    adjustLocationText: {
-        fontSize: 11,
-        color: '#f59e0b',
-        fontWeight: '600',
-    },
+        // ── Safe Mode pill (below top bar) ──
+        safeModePill: {
+            position: 'absolute',
+            bottom: 140,
+            alignSelf: 'center',
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            backgroundColor: colors.isDark ? 'rgba(7,11,20,0.82)' : 'rgba(255,255,255,0.90)',
+            borderRadius: 20,
+            borderWidth: 1,
+            borderColor: 'rgba(121,174,111,0.35)',
+            paddingHorizontal: 14,
+            paddingVertical: 9,
+            zIndex: 15,
+        },
+        safeModePillText: {
+            fontSize: 13,
+            fontWeight: '700',
+            color: '#79AE6F',
+            letterSpacing: 0.3,
+            marginLeft: 4,
+        },
 
-    // Quick actions: Safe Mode tile + 2x2 emergency grid
-    quickActionsRow: {
-        flexDirection: 'row',
-        marginHorizontal: 20,
-        marginBottom: 20,
-        gap: 10,
-    },
 
-    safeModeTile: {
-        flex: 1,
-        backgroundColor: colors.bgCard,
-        borderWidth: 1,
-        borderColor: '#79AE6F30',
-        borderRadius: 16,
-        padding: 18,
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 16,
-    },
-    safeModeIconWrap: {
-        width: 48,
-        height: 48,
-        borderRadius: 12,
-        backgroundColor: '#79AE6F18',
-        alignItems: 'center',
-        justifyContent: 'center',
-    },
-    safeModeTitle: {
-        fontSize: 16,
-        fontWeight: '800',
-        color: '#79AE6F',
-        letterSpacing: 0.3,
-    },
-    safeModeSub: {
-        fontSize: 12,
-        color: colors.textSecondary,
-        marginTop: 3,
-    },
+        // Location picker modal
+        pickerContainer: { flex: 1, backgroundColor: colors.bg },
+        pickerHeader: {
+            flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+            paddingTop: 58, paddingHorizontal: 20, paddingBottom: 12,
+            borderBottomWidth: 1, borderBottomColor: colors.bgCard,
+        },
+        pickerHeaderBtn: { padding: 4, width: 40 },
+        pickerTitle: { fontSize: 16, fontWeight: '700', color: colors.text },
+        pickerHint: { fontSize: 12, color: colors.textMuted, textAlign: 'center', paddingHorizontal: 20, paddingVertical: 12 },
+        pickerMapWrap: { flex: 1, position: 'relative' },
+        pickerPin: { position: 'absolute', top: '50%', left: '50%', marginLeft: -20, marginTop: -40, alignItems: 'center', zIndex: 10 },
+        pickerPinShadow: { width: 10, height: 4, borderRadius: 5, backgroundColor: '#00000055', marginTop: -4 },
+        pickerFooter: { padding: 20, borderTopWidth: 1, borderTopColor: colors.bgCard },
+        pickerConfirmBtn: {
+            flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+            gap: 10, backgroundColor: '#10b981', borderRadius: 16, paddingVertical: 16,
+        },
+        pickerConfirmText: { fontSize: 16, fontWeight: '700', color: '#fff' },
 
-    sosSection: {
-        flex: 1,
-        alignItems: 'center',
-        justifyContent: 'center',
-        marginBottom: 20,
-    },
+        // Overlay (panic / fall)
+        overlayContainer: {
+            flex: 1, alignItems: 'center', justifyContent: 'center', padding: 40,
+        },
+        shockwaveRing: {
+            position: 'absolute', width: 160, height: 160, borderRadius: 80, borderWidth: 2,
+        },
+        overlayCircle: {
+            width: 160, height: 160, borderRadius: 80,
+            alignItems: 'center', justifyContent: 'center', marginBottom: 30,
+        },
+        overlayCountdown: { fontSize: 64, fontWeight: '900', color: colors.text },
+        overlayTitle: { fontSize: 22, fontWeight: '900', letterSpacing: 2, marginBottom: 6 },
+        overlaySubtitle: { fontSize: 16, color: colors.textSecondary, marginBottom: 16 },
+        overlayDescription: { fontSize: 13, color: colors.textMuted, textAlign: 'center', lineHeight: 20, marginBottom: 32 },
+        overlayActionBtn: {
+            flexDirection: 'row', alignItems: 'center', gap: 10,
+            paddingVertical: 18, paddingHorizontal: 40, borderRadius: 14, borderWidth: 2,
+        },
+        overlayActionText: { fontSize: 15, fontWeight: '800', letterSpacing: 1 },
+        cancelPanicBtn: { paddingVertical: 18, paddingHorizontal: 60, borderRadius: 14, borderWidth: 2, borderColor: colors.borderStrong },
+        cancelPanicText: { fontSize: 16, fontWeight: '800', color: colors.text, letterSpacing: 2 },
 
-    // Fixed-size container that rings and button both live in — ensures ring is always centered on button
-    sosButtonContainer: {
-        width: RING_SIZE * 1.2,
-        height: RING_SIZE * 1.2,
-        alignItems: 'center',
-        justifyContent: 'center',
-    },
-
-    sosMaxRing: {
-        position: 'absolute',
-        width: RING_SIZE * 1.2,
-        height: RING_SIZE * 1.2,
-        borderRadius: (RING_SIZE * 1.2) / 2,
-        borderWidth: 5,
-        borderColor: '#fb923c30',
-    },
-
-    sosGlowWrap: {
-        width: RING_SIZE,
-        height: RING_SIZE,
-        borderRadius: RING_RADIUS,
-        shadowColor: '#f97316',
-        shadowOffset: { width: 0, height: 1 },
-        shadowOpacity: 0.3,
-        shadowRadius: 30,
-        elevation: 20,
-    },
-
-    sosBigBtn: {
-        width: RING_SIZE,
-        height: RING_SIZE,
-        borderRadius: RING_RADIUS,
-        backgroundColor: '#f97316',
-        alignItems: 'center',
-        justifyContent: 'center',
-
-        // depth
-        borderWidth: 3,
-        borderColor: '#ffffff30',
-
-        // subtle inner feel
-        overflow: 'hidden',
-    },
-
-    // optional inner ring for premium feel
-    sosInnerRing: {
-        position: 'absolute',
-        width: '85%',
-        height: '85%',
-        borderRadius: RING_RADIUS,
-        borderWidth: 2,
-        borderColor: '#ffffff20',
-    },
-
-    helpTextWrap: {
-        alignItems: 'center',
-    },
-
-    sosBigText: {
-        fontSize: 28,
-        fontWeight: '800',
-        color: '#FFFFFF',
-        letterSpacing: 3,
-        textAlign: 'center',
-    },
-
-    sosBigHint: {
-        fontSize: 10,
-        fontWeight: '600',
-        color: '#ffffffcc',
-        letterSpacing: 0.5,
-        marginTop: 7,
-        textTransform: 'uppercase',
-    },
-
-    helpHintRow: {
-        position: "absolute",
-        bottom: 26,
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'center',
-        gap: 6,
-    },
-
-    helpHintText: {
-        fontSize: 12,
-        color: '#64748b',
-        fontWeight: '500',
-    },
-
-    // Location picker modal
-    pickerContainer: { flex: 1, backgroundColor: colors.bg },
-    pickerHeader: {
-        flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
-        paddingTop: 58, paddingHorizontal: 20, paddingBottom: 12,
-        borderBottomWidth: 1, borderBottomColor: colors.bgCard,
-    },
-    pickerHeaderBtn: { padding: 4, width: 40 },
-    pickerTitle: { fontSize: 16, fontWeight: '700', color: colors.text },
-    pickerHint: { fontSize: 12, color: colors.textMuted, textAlign: 'center', paddingHorizontal: 20, paddingVertical: 12 },
-    pickerMapWrap: { flex: 1, position: 'relative' },
-    pickerPin: { position: 'absolute', top: '50%', left: '50%', marginLeft: -20, marginTop: -40, alignItems: 'center', zIndex: 10 },
-    pickerPinShadow: { width: 10, height: 4, borderRadius: 5, backgroundColor: '#00000055', marginTop: -4 },
-    pickerFooter: { padding: 20, borderTopWidth: 1, borderTopColor: colors.bgCard },
-    pickerConfirmBtn: {
-        flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
-        gap: 10, backgroundColor: '#10b981', borderRadius: 16, paddingVertical: 16,
-    },
-    pickerConfirmText: { fontSize: 16, fontWeight: '700', color: '#fff' },
-
-    // Overlay (panic / fall)
-    overlayContainer: {
-        flex: 1, alignItems: 'center', justifyContent: 'center', padding: 40,
-    },
-    shockwaveRing: {
-        position: 'absolute', width: 160, height: 160, borderRadius: 80, borderWidth: 2,
-    },
-    overlayCircle: {
-        width: 160, height: 160, borderRadius: 80,
-        alignItems: 'center', justifyContent: 'center', marginBottom: 30,
-    },
-    overlayCountdown: { fontSize: 64, fontWeight: '900', color: '#fff' },
-    overlayTitle: { fontSize: 22, fontWeight: '900', letterSpacing: 2, marginBottom: 6 },
-    overlaySubtitle: { fontSize: 16, color: '#cbd5e1', marginBottom: 16 },
-    overlayDescription: { fontSize: 13, color: '#64748b', textAlign: 'center', lineHeight: 20, marginBottom: 32 },
-    overlayActionBtn: {
-        flexDirection: 'row', alignItems: 'center', gap: 10,
-        paddingVertical: 18, paddingHorizontal: 40, borderRadius: 14, borderWidth: 2,
-    },
-    overlayActionText: { fontSize: 15, fontWeight: '800', letterSpacing: 1 },
-    cancelPanicBtn: { paddingVertical: 18, paddingHorizontal: 60, borderRadius: 14, borderWidth: 2, borderColor: '#ffffff33' },
-    cancelPanicText: { fontSize: 16, fontWeight: '800', color: '#fff', letterSpacing: 2 },
-
-    // Call 911 slider
-    sliderBar: {
-        paddingHorizontal: 20,
-        paddingBottom: 36,
-        paddingTop: 14,
-        backgroundColor: colors.bg,
-        alignItems: 'center',
-    },
-    sliderTrack: {
-        width: 280,
-        height: 60,
-        borderRadius: 30,
-        backgroundColor: colors.bgCard,
-        borderWidth: 1,
-        borderColor: '#ef444430',
-        justifyContent: 'center',
-        overflow: 'hidden',
-    },
-    sliderLabel: {
-        position: 'absolute', width: '100%', textAlign: 'center',
-        fontSize: 14, fontWeight: '600', color: '#ef444480', letterSpacing: 0.5,
-    },
-    sliderEndIcon: { position: 'absolute', right: 18 },
-    sliderThumb: {
-        position: 'absolute', left: 4, width: 52, height: 52, borderRadius: 26,
-        backgroundColor: '#ef4444', alignItems: 'center', justifyContent: 'center',
-        shadowColor: '#ef4444', shadowOffset: { width: 0, height: 0 },
-        shadowOpacity: 0.7, shadowRadius: 10, elevation: 8,
-    },
-});
+        sliderBar: {
+            position: 'absolute',
+            bottom: 0,
+            left: 0,
+            right: 0,
+            paddingHorizontal: 20,
+            paddingBottom: 44,
+            paddingTop: 24,
+            backgroundColor: colors.isDark ? 'rgba(7,11,20,0.88)' : 'rgba(248,250,252,0.95)',
+            borderTopWidth: 1,
+            borderTopColor: colors.isDark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.07)',
+            alignItems: 'center',
+            zIndex: 20,
+        },
+        sliderTrack: {
+            width: 300,
+            height: 64,
+            borderRadius: 32,
+            backgroundColor: 'rgba(239,68,68,0.08)',
+            borderWidth: 1.5,
+            borderColor: 'rgba(239,68,68,0.30)',
+            justifyContent: 'center',
+            overflow: 'hidden',
+        },
+        sliderLabel: {
+            position: 'absolute', width: '100%', textAlign: 'center',
+            fontSize: 14, fontWeight: '700', color: 'rgba(239,68,68,0.65)', letterSpacing: 1,
+        },
+        sliderEndIcon: { position: 'absolute', right: 20 },
+        sliderRow: {
+            flexDirection: 'row',
+            gap: 8,
+            alignItems: 'center',
+            justifyContent: 'center',
+        },
+    });
 }

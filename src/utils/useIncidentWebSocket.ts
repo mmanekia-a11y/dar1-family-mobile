@@ -37,12 +37,12 @@ function mapRawMessage(rawMsg: any): TimelineEntry {
     const isAi = sType === 'edge_ai' || sType === 'ai' || mType === 'ai_action' || mType === 'ai_advice';
 
     let senderDisplay: string;
-    if (isAi)                                                                    senderDisplay = 'MANTLE AI';
-    else if (sType === 'initiator' || sType === 'lone_worker')                   senderDisplay = 'YOU';
-    else if (sType === 'responder')                                              senderDisplay = `RESPONDER (${senderName || 'Responder'})`;
+    if (isAi) senderDisplay = 'MANTLE AI';
+    else if (sType === 'initiator' || sType === 'lone_worker') senderDisplay = 'YOU';
+    else if (sType === 'responder') senderDisplay = `RESPONDER (${senderName || 'Responder'})`;
     else if (sType === 'operator' || sType === 'human' || sType === 'dispatcher' || sType === 'commander') senderDisplay = senderName || 'DISPATCH CENTER';
-    else if (sType === 'system')                                                 senderDisplay = 'SYSTEM';
-    else                                                                         senderDisplay = senderName || sType.toUpperCase() || 'SYSTEM';
+    else if (sType === 'system') senderDisplay = 'SYSTEM';
+    else senderDisplay = senderName || sType.toUpperCase() || 'SYSTEM';
 
     return {
         id: rawMsg.id || `ws-${Date.now()}`,
@@ -207,7 +207,7 @@ export function useIncidentWebSocket({
                     const call = data.call ?? data;
                     const terminalStatuses = ['completed', 'failed', 'busy', 'no-answer', 'canceled'];
                     if (call?.status && terminalStatuses.includes(call.status)) {
-                        classifyIncident(incidentId, {}).catch(() => {});
+                        classifyIncident(incidentId, {}).catch(() => { });
                     }
                     break;
                 }

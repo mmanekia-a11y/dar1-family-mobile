@@ -14,6 +14,7 @@ import {
 import Icon from 'react-native-vector-icons/MaterialIcons';
 import { useTheme } from '../contexts/ThemeContext';
 import Voice from '@react-native-voice/voice';
+import { safeVoiceStart, safeVoiceStop } from '../utils/voiceMutex';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { IncidentCategory, TimelineEntry } from '../types';
 import { getSimulatedAIResponse } from '../utils/hardcodedAI';
@@ -88,7 +89,7 @@ export default function IdleScreen({ navigation }: Props) {
             Alert.alert('Speech Recognition Error', 'Unable to recognize speech. Please try again.');
         };
         return () => {
-            Voice.destroy().then(Voice.removeAllListeners);
+            safeVoiceStop().then(() => Voice.removeAllListeners()).catch(() => {});
         };
     }, []);
 
@@ -292,7 +293,7 @@ export default function IdleScreen({ navigation }: Props) {
 
         // Start actual speech recognition
         try {
-            await Voice.start('en-US');
+            await safeVoiceStart('en-US');
         } catch (error) {
             console.error('Error starting speech recognition:', error);
             Alert.alert('Error', 'Failed to start speech recognition');
@@ -316,7 +317,7 @@ export default function IdleScreen({ navigation }: Props) {
 
         // Stop speech recognition
         try {
-            await Voice.stop();
+            await safeVoiceStop();
         } catch (error) {
             console.error('Error stopping speech recognition:', error);
         }
@@ -470,7 +471,7 @@ export default function IdleScreen({ navigation }: Props) {
                             <Icon
                                 name={i <= processingStep ? 'check-circle' : 'radio-button-unchecked'}
                                 size={18}
-                                color={i <= processingStep ? '#10b981' : '#334155'}
+                                color={i <= processingStep ? '#10b981' : colors.textDisabled}
                             />
                             <Text style={[
                                 styles.processingStepText,
@@ -494,7 +495,7 @@ export default function IdleScreen({ navigation }: Props) {
                 <TouchableOpacity
                     style={styles.settingsButton}
                     onPress={() => navigation.navigate('Settings')}>
-                    <Icon name="settings" size={24} color="#94a3b8" />
+                    <Icon name="settings" size={24} color={colors.textMuted} />
                 </TouchableOpacity>
                 <View style={authState.role === 'RESPONDER' ? styles.responderDetails : styles.aiStatus}>
                     {authState.role === 'RESPONDER' ? (
@@ -546,7 +547,7 @@ export default function IdleScreen({ navigation }: Props) {
                                             <Text style={styles.incidentRowCategory}>{incident.category}</Text>
                                             <Text style={styles.incidentRowDesc} numberOfLines={1}>{incident.description}</Text>
                                         </View>
-                                        <Icon name="chevron-right" size={24} color="#64748b" />
+                                        <Icon name="chevron-right" size={24} color={colors.textMuted} />
                                     </TouchableOpacity>
                                 ))}
                             </ScrollView>
@@ -643,7 +644,7 @@ export default function IdleScreen({ navigation }: Props) {
                                     onPressIn={handleVoicePressIn}
                                     onPressOut={handleVoicePressOut}
                                     activeOpacity={0.8}>
-                                    <Icon name="mic" size={24} color={recording ? '#fff' : '#94a3b8'} />
+                                    <Icon name="mic" size={24} color={recording ? '#fff' : colors.textMuted} />
                                     <Text style={[styles.secondaryButtonText, recording && { color: '#fff' }]}>
                                         {recording ? `${recordingDuration}s` : 'Voice'}
                                     </Text>
@@ -652,7 +653,7 @@ export default function IdleScreen({ navigation }: Props) {
                             <TouchableOpacity
                                 style={styles.secondaryButton}
                                 onPress={() => setTextModalVisible(true)}>
-                                <Icon name="keyboard" size={24} color="#94a3b8" />
+                                <Icon name="keyboard" size={24} color={colors.textMuted} />
                                 <Text style={styles.secondaryButtonText}>Type</Text>
                             </TouchableOpacity>
                         </View>

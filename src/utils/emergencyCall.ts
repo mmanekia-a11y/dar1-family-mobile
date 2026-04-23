@@ -21,7 +21,7 @@ import { logger } from './logger';
 import { makeVoiceCall } from './twilioVoice';
 
 // Fallback number used when Twilio / backend are unavailable.
-const FALLBACK_NUMBER =  '+17324295791'  //'5125360732';
+const FALLBACK_NUMBER =  '+15125360732';
 
 /** Timing/count config returned by the backend for the post-911 capture window. */
 export interface CaptureConfig {
@@ -119,6 +119,7 @@ export async function call911(sessionId?: string | null): Promise<Call911Result>
             toNumber: FALLBACK_NUMBER,
             incidentId: result.incidentId ?? null,
             sessionId: sid ?? null,
+            callType: '911',
         });
         result.method = 'twilio';
         result.call = call;

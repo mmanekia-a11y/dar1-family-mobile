@@ -395,7 +395,7 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
     },
     previewSubtitle: {
         fontSize: 12,
-        color: '#94a3b8',
+        color: colors.textMuted,
         lineHeight: 18,
     },
     section: {
@@ -453,7 +453,7 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
     },
     tagText: {
         fontSize: 13,
-        color: '#93c5fd',
+        color: colors.accent,
     },
     emptyText: {
         fontSize: 13,

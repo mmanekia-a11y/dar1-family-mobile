@@ -19,6 +19,7 @@ import {
 } from 'react-native';
 import Icon from 'react-native-vector-icons/MaterialIcons';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
+import { StackActions, usePreventRemove } from '@react-navigation/native';
 import type { IncidentCategory, TimelineEntry, ResponderStatus } from '../types';
 import { getSimulatedAIResponse } from '../utils/hardcodedAI';
 import { getCurrentTimestamp, saveActiveIncidentScreen, clearActiveIncidentScreen } from '../utils/storage';
@@ -34,6 +35,7 @@ import {
     generateSuggestedReplies,
     extractIncidentContext,
     generateCategoryFollowUp,
+    analyzeEmergencyText,
     type ConversationMessage,
     type IncidentContext,
 } from '../utils/claudeService';
@@ -41,6 +43,7 @@ import { useIncidentWebSocket } from '../utils/useIncidentWebSocket';
 import Geolocation from '@react-native-community/geolocation';
 import Config from 'react-native-config';
 import Voice from '@react-native-voice/voice';
+import { safeVoiceStart, safeVoiceStop } from '../utils/voiceMutex';
 import ResponderMessageBubble from '../components/ResponderMessageBubble';
 import {
     postTelemetry,
@@ -58,10 +61,14 @@ type RootStackParamList = {
         incidentNumber: string;
         initialTimeline: TimelineEntry[];
         triggerSource?: 'immediate' | 'slider';
+        fromScreen?: 'ShiftMode';
+        locationOverride?: string;
+        triggerContext?: { transcript?: string; safeScore: number };
     };
     Map: {
         category: IncidentCategory;
         incidentId: string;
+        incidentNumber?: string;
         incidentLocation?: any;
     };
     SOP: {
@@ -95,7 +102,7 @@ const RESPONSE_STEP_COUNT = 4; // Alerted, Monitoring, Dispatched, Arrived
 
 function getSenderColor(sender?: string): string {
     if (!sender) return '#475569';
-    if (sender.includes('DISPATCH') || sender.includes('OPERATOR')) return '#3b82f6';
+    if (sender.includes('DISPATCH') || sender.includes('OPERATOR')) return '#2563eb';
     if (sender.includes('AI') || sender.includes('MANTLE')) return '#6366f1';
     if (sender.includes('SYSTEM')) return '#64748b';
     return '#475569';
@@ -139,7 +146,7 @@ const INTAKE_PROBLEMS = [
 // ── Component ─────────────────────────────────────────────
 
 export default function TimelineScreen({ route, navigation }: Props) {
-    const { category, incidentId, initialTimeline, triggerSource, incidentNumber } = route.params;
+    const { category, incidentId, initialTimeline, triggerSource, incidentNumber, fromScreen, locationOverride, triggerContext } = route.params;
     const { authState, updateStatus: updateAuthStatus } = useAuth();
     const { colors } = useTheme();
     const styles = useMemo(() => makeStyles(colors), [colors]);
@@ -153,6 +160,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
     const [timeline, setTimeline] = useState<TimelineEntry[]>(initialTimeline);
     const [statusInput, setStatusInput] = useState('');
     const [isRecording, setIsRecording] = useState(false);
+    const [playingEntryId, setPlayingEntryId] = useState<string | null>(null);
     const [acknowledgedAdvice, setAcknowledgedAdvice] = useState<Set<string>>(new Set());
     const [responderIncidentStatus, setResponderIncidentStatus] = useState<'EN_ROUTE' | 'ON_SCENE' | 'RESOLVED'>('EN_ROUTE');
     const [aiThinking, setAiThinking] = useState(false);
@@ -160,16 +168,19 @@ export default function TimelineScreen({ route, navigation }: Props) {
     const [liveTranscript, setLiveTranscript] = useState('');
     const [transcriptExpanded, setTranscriptExpanded] = useState(false);
     const voiceActiveRef = useRef(false);
+    const startListeningRef = useRef<() => void>(() => {});
 
     // ── Edge AI state ──────────────────────────────────────
     const [suggestedReplies, setSuggestedReplies] = useState<string[]>([]);
     const [isLoadingReplies, setIsLoadingReplies] = useState(false);
     const [aiContext, setAiContext] = useState<IncidentContext | null>(null);
-    
+
     const isResumingRef = useRef(
         isBackendId(incidentId) && !triggerSource && initialTimeline.length === 0
     );
 
+    const closingRef = useRef(false);
+    const [preventBack, setPreventBack] = useState(!isResponder);
     const aiDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const lastProcessedMsgRef = useRef<string | null>(null);
     const liveTranscriptRef = useRef<string>('');
@@ -185,7 +196,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
             status: responderIncidentStatus === 'RESOLVED' ? 'resolved' : 'active',
             incidentType: currentCategory ?? '',
             responderETA: responderIncidentStatus === 'EN_ROUTE' ? 'En route' :
-                          responderIncidentStatus === 'ON_SCENE' ? 'On scene' : '',
+                responderIncidentStatus === 'ON_SCENE' ? 'On scene' : '',
         });
     }, [responderIncidentStatus, currentCategory]);
 
@@ -198,28 +209,34 @@ export default function TimelineScreen({ route, navigation }: Props) {
     }, [incidentId, incidentNumber, category]);
 
     // Intercept back navigation to confirm + close the incident
-    useEffect(() => {
-        return navigation.addListener('beforeRemove', (e) => {
-            if (isResponder) return; // responders can navigate freely
-            e.preventDefault();
-            Alert.alert(
-                'Close Incident',
-                'Going back will close this incident. Are you sure?',
-                [
-                    { text: 'Stay', style: 'cancel' },
-                    {
-                        text: 'Close Incident',
-                        style: 'destructive',
-                        onPress: async () => {
-                            await workerCloseIncident(incidentId).catch(() => {});
-                            clearActiveIncidentScreen();
-                            navigation.dispatch(e.data.action);
-                        },
+    usePreventRemove(preventBack, ({ data }) => {
+        Alert.alert(
+            'Close Incident',
+            'Going back will close this incident. Are you sure?',
+            [
+                { text: 'Stay', style: 'cancel' },
+                {
+                    text: 'Close Incident',
+                    style: 'destructive',
+                    onPress: async () => {
+                        await workerCloseIncident(incidentId).catch(() => { });
+                        clearActiveIncidentScreen();
+                        closingRef.current = true;
+                        setPreventBack(false);
+                        // Defer dispatch so the re-render with preventBack:false completes first,
+                        // otherwise the new dispatch would be intercepted again.
+                        setTimeout(() => {
+                            if (fromScreen === 'ShiftMode') {
+                                navigation.dispatch(StackActions.pop(2));
+                            } else {
+                                navigation.dispatch(data.action);
+                            }
+                        }, 0);
                     },
-                ],
-            );
-        });
-    }, [navigation, isResponder, incidentId]);
+                },
+            ],
+        );
+    });
 
     useEffect(() => {
         const keyboardDidShowListener = Keyboard.addListener(
@@ -261,7 +278,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
             return;
         }
 
-        
+
         if (aiDebounceRef.current) clearTimeout(aiDebounceRef.current);
         aiDebounceRef.current = setTimeout(async () => {
             lastProcessedMsgRef.current = lastId;
@@ -317,7 +334,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                                     attachmentName: file.name,
                                 };
                                 setTimeline(prev => [...prev, newEntry]);
-                                uploadPhoto(incidentId, file.url).catch(() => {});
+                                uploadPhoto(incidentId, file.url).catch(() => { });
                             }
                         } catch (e) {
                             Alert.alert('Error', 'Could not open library');
@@ -349,7 +366,15 @@ export default function TimelineScreen({ route, navigation }: Props) {
     const onWsResolved = useCallback(() => {
         Vibration.vibrate([0, 200, 100, 200]);
         clearActiveIncidentScreen();
-        navigation.goBack();
+        closingRef.current = true;
+        setPreventBack(false);
+        setTimeout(() => {
+            if (fromScreen === 'ShiftMode') {
+                navigation.dispatch(StackActions.pop(2));
+            } else {
+                navigation.goBack();
+            }
+        }, 0);
         Alert.alert(
             'Incident Resolved',
             'This incident has been resolved via the Dashboard.',
@@ -369,8 +394,8 @@ export default function TimelineScreen({ route, navigation }: Props) {
     });
     const [isRefreshing, setIsRefreshing] = useState(false);
     const [incidentLocation, setIncidentLocation] = useState<{ latitude: number; longitude: number; address?: string } | null>(null);
-    const [gpsAddress, setGpsAddress] = useState<string | null>(null);
-    const gpsAddressFetchedRef = useRef(false);
+    const [gpsAddress, setGpsAddress] = useState<string | null>(locationOverride ?? null);
+    const gpsAddressFetchedRef = useRef(locationOverride != null);
     // Set when the backend has no stored location — the GPS watcher will fill it in on first fix
     const needsGpsFallbackRef = useRef(false);
 
@@ -462,7 +487,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                                 if (label) setGpsAddress(label);
                             }
                         })
-                        .catch(() => {});
+                        .catch(() => { });
                 }
             } else if (latestLocationRef.current) {
                 // GPS already has a fix — use it immediately.
@@ -474,7 +499,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                 console.log('[Timeline] Incident has no stored location, waiting for first GPS fix');
                 needsGpsFallbackRef.current = true;
             }
-        }).catch(() => {});
+        }).catch(() => { });
     }, [incidentId]);
 
     useEffect(() => {
@@ -519,11 +544,14 @@ export default function TimelineScreen({ route, navigation }: Props) {
         voiceActiveRef.current = true;
 
         const startListening = async () => {
+            if (!voiceActiveRef.current) return;
             try {
-                await Voice.start('en-US');
+                await safeVoiceStart('en-US');
             } catch { /* ignore */ }
         };
 
+        // Expose so other handlers (e.g. after recording stops) can restart listening
+        startListeningRef.current = startListening;
         Voice.onSpeechPartialResults = (e) => {
             setLiveTranscript(e.value?.[0] ?? '');
         };
@@ -540,14 +568,13 @@ export default function TimelineScreen({ route, navigation }: Props) {
                 setTimeout(startListening, 1000);
             }
         };
-        Voice.onSpeechVolumeChanged = () => {};
+        Voice.onSpeechVolumeChanged = () => { };
 
         startListening();
 
         return () => {
             voiceActiveRef.current = false;
-            Voice.stop().catch(() => {});
-            Voice.destroy().catch(() => {});
+            safeVoiceStop().catch(() => { });
         };
     }, []);
 
@@ -583,25 +610,90 @@ export default function TimelineScreen({ route, navigation }: Props) {
     useEffect(() => {
         if (isResumingRef.current) return;
 
-        const timer = setTimeout(() => {
+        let cancelled = false;
+
+        const showSelectionPrompt = () => {
+            if (cancelled) return;
+            const selectionEntry: TimelineEntry = {
+                id: `ai-select-${Date.now()}`,
+                type: 'AI_ADVICE',
+                badge: 'ADVICE',
+                timestamp: getCurrentTimestamp(),
+                content: 'Please provide category selection for optimized response.',
+            };
+            setTimeline(prev => [...prev, selectionEntry]);
+            setSuggestedReplies(['Medical Emergency', 'Fire & Smoke', 'Security Threat', 'Other']);
+            setAiThinking(false);
+        };
+
+        const run = async () => {
+            await new Promise<void>(resolve => setTimeout(resolve, 1500));
+            if (cancelled) return;
+
+            // ── ShiftMode: attempt AI auto-classification ──
+            if (fromScreen === 'ShiftMode') {
+                const transcript = triggerContext?.transcript;
+                if (transcript && transcript.trim().length > 8) {
+                    setAiThinking(true);
+                    try {
+                        const result = await analyzeEmergencyText(transcript);
+                        if (cancelled) return;
+                        const cat = result.category; // 'MEDICAL' | 'FIRE' | 'SECURITY'
+                        if (!cat) { showSelectionPrompt(); return; }
+                        setCurrentCategory(cat);
+                        setIntakeSelectionMade(true);
+
+                        const classMsg = `Shield AI classified this as a ${cat.toLowerCase()} incident based on voice context (safety score: ${triggerContext?.safeScore ?? '?'}/100).`;
+                        const classEntry: TimelineEntry = {
+                            id: `ai-classify-${Date.now()}`,
+                            type: 'AI_ACTION',
+                            badge: 'ACTION',
+                            timestamp: getCurrentTimestamp(),
+                            content: classMsg,
+                        };
+                        setTimeline(prev => [...prev, classEntry]);
+                        addAIMessage(incidentId, classMsg, 'ai_action').catch(() => {});
+
+                        classifyIncident(incidentId, {
+                            clientClassification: cat === 'MEDICAL' ? 'medical' : cat === 'FIRE' ? 'fire' : 'workplace_violence',
+                            audioTranscript: transcript,
+                            currentRiskScore: triggerContext?.safeScore,
+                        }).catch(() => {});
+
+                        const followUp = await generateCategoryFollowUp(cat);
+                        if (cancelled) return;
+                        const questionEntry: TimelineEntry = {
+                            id: `ai-followup-${Date.now()}`,
+                            type: 'AI_ADVICE',
+                            badge: 'ADVICE',
+                            timestamp: getCurrentTimestamp(),
+                            content: followUp.question,
+                        };
+                        setTimeline(prev => [...prev, questionEntry]);
+                        addAIMessage(incidentId, followUp.question, 'ai_advice').catch(() => {});
+                        setSuggestedReplies(followUp.replies);
+                    } catch {
+                        showSelectionPrompt();
+                    } finally {
+                        if (!cancelled) setAiThinking(false);
+                    }
+                } else {
+                    // Not enough voice context — ask commander to select
+                    showSelectionPrompt();
+                }
+                return;
+            }
+
+            // ── Normal flow (LoneWorker / all other screens) ──
             if (category === null) {
-                // No category yet — ask the user to select one
-                const selectionEntry: TimelineEntry = {
-                    id: `ai-select-${Date.now()}`,
-                    type: 'AI_ADVICE',
-                    badge: 'ADVICE',
-                    timestamp: getCurrentTimestamp(),
-                    content: 'Please provide category selection for optimized response.',
-                };
-                setTimeline(prev => [...prev, selectionEntry]);
-                setSuggestedReplies(['Medical Emergency', 'Fire & Smoke', 'Security Threat', 'Other']);
-                setAiThinking(false);
+                showSelectionPrompt();
             } else {
                 setAiThinking(true);
                 const aiResponse = getSimulatedAIResponse(category, authState.role as 'INITIATOR' | 'RESPONDER');
                 const advices = aiResponse.advice.length > 0 ? aiResponse.advice : ['Remain calm, help is on the way.'];
                 advices.forEach((advice, i) => {
                     setTimeout(() => {
+                        if (cancelled) return;
                         const adviceEntry: TimelineEntry = {
                             id: `ai-advice-${Date.now()}-${i}`,
                             type: 'AI_ADVICE',
@@ -610,40 +702,43 @@ export default function TimelineScreen({ route, navigation }: Props) {
                             content: advice,
                         };
                         setTimeline(prev => [...prev, adviceEntry]);
-                        addAIMessage(incidentId, advice, 'ai_advice').catch(() => {});
-                        if (i === advices.length - 1) setAiThinking(false);
+                        addAIMessage(incidentId, advice, 'ai_advice').catch(() => { });
+                        if (i === advices.length - 1 && !cancelled) setAiThinking(false);
                     }, i * 800);
                 });
             }
-        }, 1500);
-        return () => clearTimeout(timer);
+        };
+
+        run().catch(() => {});
+        return () => { cancelled = true; };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [category, initialTimeline]);
 
     const sendMessage = useCallback(async (content: string, customSender?: string) => {
-    const sender = customSender || (isResponder
-        ? `RESPONDER (${authState.responderProfile?.name || 'You'})`
-        : 'YOU');
+        const sender = customSender || (isResponder
+            ? `RESPONDER (${authState.responderProfile?.name || 'You'})`
+            : 'YOU');
 
-    const newEntry: TimelineEntry = {
-        id: Date.now().toString(),
-        type: 'HUMAN_MESSAGE',
-        sender,
-        timestamp: getCurrentTimestamp(),
-        content,
-    };
-    setTimeline(prev => [...prev, newEntry]);
-    setIntakeSelectionMade(true);
+        const newEntry: TimelineEntry = {
+            id: Date.now().toString(),
+            type: 'HUMAN_MESSAGE',
+            sender,
+            timestamp: getCurrentTimestamp(),
+            content,
+        };
+        setTimeline(prev => [...prev, newEntry]);
+        setIntakeSelectionMade(true);
 
-    // ← Derive sender_type from role — never let it default to undefined
-    const senderType = isResponder ? 'responder' : 'initiator';
+        // ← Derive sender_type from role — never let it default to undefined
+        const senderType = isResponder ? 'responder' : 'initiator';
 
-    try {
-        await addTimelineEntry(incidentId, content, 'text', senderType);
-    } catch (err) {
-        console.log('Failed to post message to API', err);
-    }
-    wsSend({ type: 'message.new', content, sender_type: senderType });
-}, [isResponder, authState.responderProfile, authState.role, incidentId]);
+        try {
+            await addTimelineEntry(incidentId, content, 'text', senderType);
+        } catch (err) {
+            console.log('Failed to post message to API', err);
+        }
+        wsSend({ type: 'message.new', content, sender_type: senderType });
+    }, [isResponder, authState.responderProfile, authState.role, incidentId]);
 
 
     const handleCategoryConfirm = useCallback(async (cat: 'MEDICAL' | 'FIRE' | 'SECURITY') => {
@@ -653,7 +748,10 @@ export default function TimelineScreen({ route, navigation }: Props) {
         // Immediately update category state so the guard in the debounced effect lifts
         setCurrentCategory(cat);
         // Classify the incident on the backend (assigns SOP + starts AI agent)
-        classifyIncident(incidentId, { clientClassification: cat === 'MEDICAL' ? 'medical' : cat === 'FIRE' ? 'fire' : 'workplace_violence' }).catch(() => {});
+        classifyIncident(incidentId, {
+            clientClassification: cat === 'MEDICAL' ? 'medical' : cat === 'FIRE' ? 'fire' : 'workplace_violence',
+            audioTranscript: liveTranscript || undefined,
+        }).catch(() => { });
         // Generate a SOP-based follow-up question + reply options using AI
         setIsLoadingReplies(true);
         try {
@@ -667,7 +765,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                 content: followUp.question,
             };
             setTimeline(prev => [...prev, questionEntry]);
-            addAIMessage(incidentId, followUp.question, 'ai_advice').catch(() => {});
+            addAIMessage(incidentId, followUp.question, 'ai_advice').catch(() => { });
             setSuggestedReplies(followUp.replies);
         } catch {
             setSuggestedReplies(isResponder
@@ -685,43 +783,59 @@ export default function TimelineScreen({ route, navigation }: Props) {
         setSuggestedReplies([]);
     }, [statusInput, sendMessage]);
 
-    const handleVoiceRecording = useCallback(async () => {
-        if (isRecording) {
-            try {
-                const result = await audioRecorder.stopRecording();
-                setIsRecording(false);
-                const entryId = Date.now().toString();
-                const newEntry: TimelineEntry = {
-                    id: entryId,
-                    type: 'AUDIO',
-                    sender: 'YOU',
-                    timestamp: getCurrentTimestamp(),
-                    content: 'Voice note',
-                    audioDuration: result.duration.toString(),
-                    mediaUrl: result.audioUrl,
-                };
-                setTimeline(prev => [...prev, newEntry]);
-                uploadAudio(incidentId, result.audioUrl)
-                    .catch(() => {})
-                    .finally(async () => {
-                        try {
-                            const path = result.audioUrl.startsWith('file://')
-                                ? result.audioUrl.slice(7)
-                                : result.audioUrl;
-                            if (await RNFS.exists(path)) await RNFS.unlink(path);
-                        } catch { /* ignore */ }
-                    });
-            } catch {
-                Alert.alert('Error', 'Failed to stop recording');
-                setIsRecording(false);
+    const handleVoicePressIn = useCallback(async () => {
+        if (isRecording) return;
+        // Guard: the chunked background session recorder (from ShiftMode) uses the same
+        // audio device. If it's active, single-shot voice notes can't run simultaneously.
+        if (audioRecorder.isRecording()) {
+            Alert.alert(
+                'Mic In Use',
+                'The background safety session is currently using the microphone. Voice notes are unavailable while a monitoring session is active.',
+            );
+            return;
+        }
+        try {
+            await audioRecorder.startRecording();
+            setIsRecording(true);
+            Vibration.vibrate(30);
+        } catch (error: any) {
+            Alert.alert('Microphone Error', error.message || 'Failed to start recording. Check microphone permissions.');
+        }
+    }, [isRecording]);
+
+    const handleVoicePressOut = useCallback(async () => {
+        if (!isRecording) return;
+        try {
+            const result = await audioRecorder.stopRecording();
+            setIsRecording(false);
+            Vibration.vibrate(20);
+            // Restart Voice transcription — the recorder held the mic exclusively,
+            // so Voice was interrupted. Give the audio session ~300ms to reset first.
+            setTimeout(() => {
+                startListeningRef.current();
+            }, 300);
+            // Discard very short recordings (< 0.5s — accidental taps)
+            if (!result.audioUrl || result.audioUrl === '') {
+                return;
             }
-        } else {
-            try {
-                await audioRecorder.startRecording();
-                setIsRecording(true);
-            } catch (error: any) {
-                Alert.alert('Error', error.message || 'Failed to start recording');
-            }
+            const entryId = Date.now().toString();
+            const newEntry: TimelineEntry = {
+                id: entryId,
+                type: 'AUDIO',
+                sender: 'YOU',
+                timestamp: getCurrentTimestamp(),
+                content: 'Voice note',
+                audioDuration: result.duration > 0 ? result.duration.toString() : '—',
+                mediaUrl: result.audioUrl,
+            };
+            setTimeline(prev => [...prev, newEntry]);
+            // Upload but keep the local file — it stays in the app's cache dir
+            // and can be cleaned up when the user leaves the screen. This allows
+            // tap-to-play on the audio bubble without needing a backend URL.
+            uploadAudio(incidentId, result.audioUrl).catch(() => { });
+        } catch {
+            setIsRecording(false);
+            Alert.alert('Error', 'Failed to stop recording');
         }
     }, [isRecording, incidentId]);
 
@@ -739,7 +853,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                     attachmentName: file.name,
                 };
                 setTimeline(prev => [...prev, newEntry]);
-                uploadPhoto(incidentId, file.url).catch(() => {});
+                uploadPhoto(incidentId, file.url).catch(() => { });
             }
         } catch (error: any) {
             Alert.alert('Error', error.message || 'Failed to capture photo');
@@ -760,13 +874,44 @@ export default function TimelineScreen({ route, navigation }: Props) {
                     attachmentName: file.name,
                 };
                 setTimeline(prev => [...prev, newEntry]);
-                uploadVideo(incidentId, file.url).catch(() => {});
+                uploadVideo(incidentId, file.url).catch(() => { });
             }
         } catch (error: any) {
             Alert.alert('Error', error.message || 'Failed to upload video');
         }
     }, [incidentId]);
 
+    const handlePlayAudio = useCallback(async (entry: TimelineEntry) => {
+        if (playingEntryId === entry.id) {
+            await audioRecorder.stopPlayback();
+            setPlayingEntryId(null);
+            // Restart transcription after manual stop
+            setTimeout(() => startListeningRef.current(), 300);
+            return;
+        }
+        if (playingEntryId) {
+            await audioRecorder.stopPlayback();
+        }
+        if (!entry.mediaUrl) {
+            Alert.alert('Not Available', 'This recording is no longer available on this device.');
+            return;
+        }
+        try {
+            // Stop Voice so it isn't holding the audio session
+            await safeVoiceStop();
+            setPlayingEntryId(entry.id);
+            await audioRecorder.startPlayback(entry.mediaUrl, () => {
+                setPlayingEntryId(null);
+                // Resume transcription once playback ends naturally
+                setTimeout(() => startListeningRef.current(), 300);
+            });
+        } catch (e: any) {
+            setPlayingEntryId(null);
+            // Resume transcription even if playback failed
+            setTimeout(() => startListeningRef.current(), 300);
+            Alert.alert('Playback Error', e?.message || 'Could not play this audio.');
+        }
+    }, [playingEntryId]);
     const handleAcknowledgeAdvice = useCallback((entryId: string) => {
         setAcknowledgedAdvice(prev => new Set([...prev, entryId]));
     }, []);
@@ -818,10 +963,8 @@ export default function TimelineScreen({ route, navigation }: Props) {
                 <View style={styles.header}>
                     {/* Row 1: Back | Live Status | wifi */}
                     <View style={styles.headerRow1}>
-                        <TouchableOpacity onPress={() => {
-                            if (!isResponder) navigation.goBack();
-                        }}>
-                            <Icon name="arrow-back-ios" size={20} color="#f8fafc" style={{ margin: 4 }} />
+                        <TouchableOpacity onPress={() => navigation.goBack()}>
+                            <Icon name="arrow-back-ios" size={20} color={colors.isDark ? '#f8fafc' : '#1e293b'} style={{ margin: 4 }} />
                         </TouchableOpacity>
                         <View style={styles.headerRow1Center}>
                             <Text style={styles.statusLiveLabel}>EMERGENCY STATUS</Text>
@@ -844,7 +987,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                     {/* Row 3: Map action */}
                     <TouchableOpacity
                         style={styles.mapOpenBtn}
-                        onPress={() => navigation.navigate('Map', { category: currentCategory, incidentId, incidentLocation: incidentLocation ? { ...incidentLocation, address: incidentLocation.address || gpsAddress || undefined } : undefined })}
+                        onPress={() => navigation.navigate('Map', { category: currentCategory, incidentId, incidentNumber, incidentLocation: incidentLocation ? { ...incidentLocation, address: incidentLocation.address || gpsAddress || undefined } : undefined })}
                         activeOpacity={0.75}
                     >
                         <Icon name="map" size={15} color="#60a5fa" />
@@ -884,8 +1027,8 @@ export default function TimelineScreen({ route, navigation }: Props) {
                             {/* ── AI / System / MC messages ── */}
                             {(entry.type === 'AI_ACTION' || entry.type === 'AI_ADVICE') && (
                                 <View style={styles.otherMessageRow}>
-                                    <View style={[styles.avatarIcon, { backgroundColor: '#1e3a8a' }]}>
-                                        <Icon name="auto-awesome" size={14} color="#60a5fa" />
+                                    <View style={[styles.avatarIcon, { backgroundColor: colors.isDark ? '#1e3a8a' : '#dbeafe' }]}>
+                                        <Icon name="auto-awesome" size={14} color={colors.accent} />
                                     </View>
                                     <View style={[styles.otherBubble, styles.aiBubble]}>
                                         <Text style={styles.otherSenderLabel}>{'● SHIELD AI'}</Text>
@@ -921,7 +1064,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                                 const isMC = entry.sender?.includes('CENTER') || entry.sender?.includes('DISPATCH') || entry.sender?.includes('OPERATOR');
                                 return (
                                     <View style={styles.otherMessageRow}>
-                                        <View style={[styles.avatarIcon, { backgroundColor: isMC ? '#334155' : getSenderColor(entry.sender) }]}>
+                                        <View style={[styles.avatarIcon, { backgroundColor: isMC ? colors.borderStrong : getSenderColor(entry.sender) }]}>
                                             {isMC ? (
                                                 <Text style={styles.avatarText}>MC</Text>
                                             ) : (
@@ -963,11 +1106,21 @@ export default function TimelineScreen({ route, navigation }: Props) {
                             {/* ── Audio ── */}
                             {entry.type === 'AUDIO' && (
                                 <View style={styles.audioEntry}>
-                                    <View style={styles.audioIcon}>
-                                        <Icon name="mic" size={18} color="#3b82f6" />
-                                    </View>
+                                    <TouchableOpacity
+                                        style={styles.audioIcon}
+                                        onPress={() => handlePlayAudio(entry)}
+                                        activeOpacity={0.75}
+                                    >
+                                        <Icon
+                                            name={playingEntryId === entry.id ? 'stop' : 'play-arrow'}
+                                            size={20}
+                                            color={colors.accent}
+                                        />
+                                    </TouchableOpacity>
                                     <View style={styles.audioContent}>
-                                        <Text style={styles.audioText}>Voice Note • {entry.audioDuration}s</Text>
+                                        <Text style={styles.audioText}>
+                                            Voice Note{entry.audioDuration && entry.audioDuration !== '—' ? ` • ${entry.audioDuration}s` : ''}
+                                        </Text>
                                         <Text style={styles.timestamp}>{entry.timestamp}</Text>
                                         {entry.transcription && (
                                             <View style={styles.transcriptionBlock}>
@@ -976,6 +1129,13 @@ export default function TimelineScreen({ route, navigation }: Props) {
                                             </View>
                                         )}
                                     </View>
+                                    {playingEntryId === entry.id && (
+                                        <View style={styles.playingIndicator}>
+                                            <View style={[styles.playingBar, { height: 10 }]} />
+                                            <View style={[styles.playingBar, { height: 16 }]} />
+                                            <View style={[styles.playingBar, { height: 8 }]} />
+                                        </View>
+                                    )}
                                 </View>
                             )}
 
@@ -988,7 +1148,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                 {/* ── Live transcript ── */}
                 {liveTranscript.trim().length > 0 && (
                     <View style={[styles.ownMessageRow, { marginBottom: 14 }]}>
-                        <TouchableOpacity 
+                        <TouchableOpacity
                             style={[styles.ownBubble, styles.liveTranscriptBubble]}
                             onPress={() => setTranscriptExpanded(!transcriptExpanded)}
                             activeOpacity={0.8}
@@ -997,8 +1157,8 @@ export default function TimelineScreen({ route, navigation }: Props) {
                                 <Icon name="mic" size={12} color="#ef4444" />
                                 <Text style={styles.liveTranscriptLabel}>LISTENING...</Text>
                             </View>
-                            <Text 
-                                style={styles.liveTranscriptText} 
+                            <Text
+                                style={styles.liveTranscriptText}
                                 numberOfLines={transcriptExpanded ? undefined : 2}
                             >
                                 {liveTranscript}
@@ -1079,7 +1239,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                 {/* AI thinking */}
                 {aiThinking && (
                     <View style={styles.typingIndicator}>
-                        <View style={[styles.avatarIcon, { backgroundColor: '#334155' }]}>
+                        <View style={[styles.avatarIcon, { backgroundColor: colors.borderStrong }]}>
                             <Text style={styles.avatarText}>MC</Text>
                         </View>
                         <View style={styles.typingDots}>
@@ -1094,6 +1254,13 @@ export default function TimelineScreen({ route, navigation }: Props) {
 
 
             {/* ── Footer ── */}
+            {/* Hold-to-record tooltip */}
+            {isRecording && (
+                <View style={styles.recordingTooltip}>
+                    <View style={styles.recordingDot} />
+                    <Text style={styles.recordingTooltipText}>Recording… release to send</Text>
+                </View>
+            )}
             <View style={styles.footer}>
                 <View style={styles.inputContainer}>
                     <TouchableOpacity style={styles.attachButton} onPress={handleAttachment}>
@@ -1108,14 +1275,28 @@ export default function TimelineScreen({ route, navigation }: Props) {
                         onSubmitEditing={handleStatusUpdate}
                         returnKeyType="send"
                     />
-                    <TouchableOpacity style={styles.micButton} onPress={handleVoiceRecording}>
-                        <Icon name="mic" size={22} color={isRecording ? '#ef4444' : '#94a3b8'} />
+                    {/* Mic button — hold to record, release to send */}
+                    <TouchableOpacity
+                        style={[
+                            styles.micButton,
+                            isRecording && styles.micButtonActive,
+                        ]}
+                        onPressIn={handleVoicePressIn}
+                        onPressOut={handleVoicePressOut}
+                        activeOpacity={0.7}
+                    >
+                        <Icon
+                            name="mic"
+                            size={22}
+                            color={isRecording ? '#fff' : colors.textMuted}
+                        />
                     </TouchableOpacity>
                 </View>
                 <TouchableOpacity style={styles.sendButton} onPress={handleStatusUpdate}>
                     <Icon name="send" size={20} color="#fff" />
                 </TouchableOpacity>
             </View>
+
         </KeyboardAvoidingView>
     );
 }
@@ -1124,478 +1305,524 @@ export default function TimelineScreen({ route, navigation }: Props) {
 
 function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext').useTheme>['colors']) {
     return StyleSheet.create({
-    container: {
-        flex: 1,
-        backgroundColor: colors.bg,
-    },
+        container: {
+            flex: 1,
+            backgroundColor: colors.bg,
+        },
 
-    // ── Header ────────────────────────────────────────────
-    header: {
-        paddingTop: 52,
-        paddingHorizontal: 16,
-        paddingBottom: 10,
-        backgroundColor: colors.bg,
-        borderBottomWidth: 1,
-        borderBottomColor: colors.border,
-    },
+        // ── Header ────────────────────────────────────────────
+        header: {
+            paddingTop: 52,
+            paddingHorizontal: 16,
+            paddingBottom: 10,
+            backgroundColor: colors.bg,
+            borderBottomWidth: 1,
+            borderBottomColor: colors.border,
+        },
 
-    // Row 1
-    headerRow1: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        marginBottom: 2,
-    },
-    headerRow1Center: {
-        position: 'absolute',
-        left: 0,
-        right: 0,
-        alignItems: 'center',
-    },
-    statusLiveLabel: {
-        fontSize: 9,
-        fontWeight: '700',
-        color: colors.textMuted,
-        letterSpacing: 1.5,
-        marginBottom: 2,
-    },
-    statusDotRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 7,
-    },
-    statusLiveDot: {
-        width: 8,
-        height: 8,
-        borderRadius: 4,
-    },
-    statusLiveValue: {
-        fontSize: 15,
-        fontWeight: '900',
-        letterSpacing: 1,
-    },
+        // Row 1
+        headerRow1: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            marginBottom: 2,
+        },
+        headerRow1Center: {
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            alignItems: 'center',
+            top: 1
+        },
+        statusLiveLabel: {
+            fontSize: 9,
+            fontWeight: '700',
+            color: colors.textMuted,
+            letterSpacing: 1.5,
+            marginBottom: 2,
+        },
+        statusDotRow: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 7,
+        },
+        statusLiveDot: {
+            width: 8,
+            height: 8,
+            borderRadius: 4,
+        },
+        statusLiveValue: {
+            fontSize: 15,
+            fontWeight: '900',
+            letterSpacing: 1,
+        },
 
-    // Row 2
-    incidentId: {
-        fontSize: 10,
-        color: colors.textMuted,
-        fontFamily: 'monospace',
-        textAlign: 'left',
-        marginBottom: 8,
-        letterSpacing: 1.1
-    },
+        // Row 2
+        incidentId: {
+            fontSize: 10,
+            color: colors.textMuted,
+            fontFamily: 'monospace',
+            textAlign: 'left',
+            marginBottom: 8,
+            letterSpacing: 1.1
+        },
 
-    // Row 3: Map action
-    mapOpenBtn: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 6,
-        backgroundColor: `${colors.accent}14`,
-        paddingHorizontal: 12,
-        paddingVertical: 10,
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: `${colors.accent}33`,
-        marginBottom: 8,
-    },
+        // Row 3: Map action
+        mapOpenBtn: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            backgroundColor: `${colors.accent}14`,
+            paddingHorizontal: 12,
+            paddingVertical: 10,
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: `${colors.accent}33`,
+            marginBottom: 8,
+        },
 
-    // Row 4: Sensor status
-    sensorRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 6,
-    },
-    mapOpenBtnText: {
-        flex: 1,
-        fontSize: 11,
-        color: colors.accent,
-        fontWeight: '600',
-    },
-    sensorPill: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 5,
-        paddingHorizontal: 10,
-        paddingVertical: 4,
-        borderRadius: 12,
-        backgroundColor: colors.borderSubtle,
-        borderWidth: 1,
-        borderColor: colors.border,
-    },
-    sensorPillActive: {
-        borderColor: `${colors.accentGreen}4D`,
-        backgroundColor: `${colors.accentGreen}12`,
-    },
-    sensorPillText: {
-        fontSize: 10,
-        fontWeight: '700',
-        color: colors.textMuted,
-        letterSpacing: 0.5,
-    },
-    sensorDot: {
-        width: 5,
-        height: 5,
-        borderRadius: 3,
-        backgroundColor: colors.textMuted,
-    },
+        // Row 4: Sensor status
+        sensorRow: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+        },
+        mapOpenBtnText: {
+            flex: 1,
+            fontSize: 11,
+            color: colors.isDark ? "white": "black",
+            fontWeight: '600',
+        },
+        sensorPill: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            paddingHorizontal: 10,
+            paddingVertical: 4,
+            borderRadius: 12,
+            backgroundColor: colors.borderSubtle,
+            borderWidth: 1,
+            borderColor: colors.border,
+        },
+        sensorPillActive: {
+            borderColor: `${colors.accentGreen}4D`,
+            backgroundColor: `${colors.accentGreen}12`,
+        },
+        sensorPillText: {
+            fontSize: 10,
+            fontWeight: '700',
+            color: colors.textMuted,
+            letterSpacing: 0.5,
+        },
+        sensorDot: {
+            width: 5,
+            height: 5,
+            borderRadius: 3,
+            backgroundColor: colors.textMuted,
+        },
 
-    // ── Timeline ──────────────────────────────────────────
-    timeline: {
-        flex: 1,
-        paddingHorizontal: 14,
-        paddingTop: 14,
-    },
-    timelineEntry: {
-        marginBottom: 14,
-    },
+        // ── Timeline ──────────────────────────────────────────
+        timeline: {
+            flex: 1,
+            paddingHorizontal: 14,
+            paddingTop: 14,
+        },
+        timelineEntry: {
+            marginBottom: 14,
+        },
 
-    // ── Chat Bubbles — Avatar ─────────────────────────────
-    avatarIcon: {
-        width: 30,
-        height: 30,
-        borderRadius: 15,
-        alignItems: 'center',
-        justifyContent: 'center',
-        flexShrink: 0,
-    },
-    avatarText: {
-        fontSize: 10,
-        fontWeight: '900',
-        color: colors.textSecondary,
-        letterSpacing: 0.5,
-    },
+        // ── Chat Bubbles — Avatar ─────────────────────────────
+        avatarIcon: {
+            width: 30,
+            height: 30,
+            borderRadius: 15,
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
+        },
+        avatarText: {
+            fontSize: 10,
+            fontWeight: '900',
+            color: colors.textSecondary,
+            letterSpacing: 0.5,
+        },
 
-    // ── Chat Bubbles — OWN (right) ────────────────────────
-    ownMessageRow: {
-        alignItems: 'flex-end',
-        marginLeft: 48,
-    },
-    ownBubble: {
-        backgroundColor: colors.isDark ? '#334155' : colors.accent,
-        borderRadius: 18,
-        borderBottomRightRadius: 4,
-        padding: 12,
-        maxWidth: '90%',
-    },
-    ownBubbleText: {
-        color: colors.isDark ? colors.text : '#fff',
-        fontSize: 14,
-        lineHeight: 20,
-    },
-    ownBubbleTime: {
-        color: colors.isDark ? 'rgba(255,255,255,0.45)' : 'rgba(255,255,255,0.7)',
-        fontSize: 9,
-        marginTop: 5,
-        textAlign: 'right',
-    },
+        // ── Chat Bubbles — OWN (right) ────────────────────────
+        ownMessageRow: {
+            alignItems: 'flex-end',
+            marginLeft: 48,
+        },
+        ownBubble: {
+            backgroundColor: colors.isDark ? '#334155' : '#2563eb',
+            borderRadius: 18,
+            borderBottomRightRadius: 4,
+            padding: 12,
+            maxWidth: '90%',
+        },
+        ownBubbleText: {
+            color: '#fff',
+            fontSize: 14,
+            lineHeight: 20,
+        },
+        ownBubbleTime: {
+            color: 'rgba(255,255,255,0.55)',
+            fontSize: 9,
+            marginTop: 5,
+            textAlign: 'right',
+        },
 
-    // ── Chat Bubbles — OTHER (left) ───────────────────────
-    otherMessageRow: {
-        flexDirection: 'row',
-        alignItems: 'flex-end',
-        marginRight: 48,
-        gap: 8,
-    },
-    otherBubble: {
-        backgroundColor: colors.bgCard,
-        borderRadius: 18,
-        borderBottomLeftRadius: 4,
-        padding: 12,
-        flex: 1,
-        borderWidth: 1,
-        borderColor: colors.borderStrong,
-    },
-    aiBubble: {
-        backgroundColor: colors.isDark ? 'rgba(30, 58, 138, 0.35)' : 'rgba(37, 99, 235, 0.08)',
-        borderColor: colors.isDark ? 'rgba(96, 165, 250, 0.2)' : 'rgba(37, 99, 235, 0.2)',
-    },
-    otherSenderLabel: {
-        fontSize: 9,
-        fontWeight: '800',
-        color: colors.textMuted,
-        marginBottom: 5,
-        letterSpacing: 0.8,
-    },
-    otherBubbleText: {
-        color: colors.text,
-        fontSize: 14,
-        lineHeight: 20,
-    },
-    otherBubbleTime: {
-        color: colors.textMuted,
-        fontSize: 9,
-        marginTop: 5,
-    },
+        // ── Chat Bubbles — OTHER (left) ───────────────────────
+        otherMessageRow: {
+            flexDirection: 'row',
+            alignItems: 'flex-end',
+            marginRight: 48,
+            gap: 8,
+        },
+        otherBubble: {
+            backgroundColor: colors.isDark ? colors.bgCard : '#f1f5f9',
+            borderRadius: 18,
+            borderBottomLeftRadius: 4,
+            padding: 12,
+            flex: 1,
+            borderWidth: 1,
+            borderColor: colors.isDark ? colors.borderStrong : '#cbd5e1',
+        },
+        aiBubble: {
+            backgroundColor: colors.isDark ? 'rgba(30, 58, 138, 0.35)' : '#eff6ff',
+            borderColor: colors.isDark ? 'rgba(96, 165, 250, 0.2)' : '#bfdbfe',
+        },
+        otherSenderLabel: {
+            fontSize: 9,
+            fontWeight: '800',
+            color: colors.textMuted,
+            marginBottom: 5,
+            letterSpacing: 0.8,
+        },
+        otherBubbleText: {
+            color: colors.text,
+            fontSize: 14,
+            lineHeight: 20,
+        },
+        otherBubbleTime: {
+            color: colors.textMuted,
+            fontSize: 9,
+            marginTop: 5,
+        },
 
-    // ── Suggested Replies ─────────────────────────────────
-    suggestedRepliesWrap: {
-        marginTop: 10,
-        marginLeft: 38,
-    },
-    suggestedLabel: {
-        fontSize: 9,
-        fontWeight: '700',
-        color: colors.textMuted,
-        letterSpacing: 1.2,
-        marginBottom: 8,
-    },
-    suggestedPillsRow: {
-        flexDirection: 'row',
-        flexWrap: 'wrap',
-        gap: 8,
-    },
-    suggestedPill: {
-        backgroundColor: `${colors.accentGreen}1F`,
-        borderWidth: 1,
-        borderColor: `${colors.accentGreen}59`,
-        borderRadius: 16,
-        paddingHorizontal: 14,
-        paddingVertical: 8,
-    },
-    suggestedPillText: {
-        fontSize: 13,
-        fontWeight: '700',
-        color: colors.accentGreen,
-    },
-    suggestedPillDanger: {
-        backgroundColor: `${colors.accentRed}1F`,
-        borderColor: `${colors.accentRed}59`,
-    },
-    suggestedPillTextDanger: {
-        color: colors.accentRed,
-    },
+        // ── Suggested Replies ─────────────────────────────────
+        suggestedRepliesWrap: {
+            marginTop: 10,
+            marginLeft: 38,
+        },
+        suggestedLabel: {
+            fontSize: 9,
+            fontWeight: '700',
+            color: colors.textMuted,
+            letterSpacing: 1.2,
+            marginBottom: 8,
+        },
+        suggestedPillsRow: {
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            gap: 8,
+        },
+        suggestedPill: {
+            backgroundColor: `${colors.accentGreen}1F`,
+            borderWidth: 1,
+            borderColor: `${colors.accentGreen}59`,
+            borderRadius: 16,
+            paddingHorizontal: 14,
+            paddingVertical: 8,
+        },
+        suggestedPillText: {
+            fontSize: 13,
+            fontWeight: '700',
+            color: colors.accentGreen,
+        },
+        suggestedPillDanger: {
+            backgroundColor: `${colors.accentRed}1F`,
+            borderColor: `${colors.accentRed}59`,
+        },
+        suggestedPillTextDanger: {
+            color: colors.accentRed,
+        },
 
-    // ── Audio ─────────────────────────────────────────────
-    audioEntry: {
-        flexDirection: 'row',
-        backgroundColor: colors.bgCard,
-        borderRadius: 14,
-        padding: 12,
-        gap: 12,
-    },
-    audioIcon: {
-        width: 38,
-        height: 38,
-        borderRadius: 19,
-        backgroundColor: `${colors.accent}26`,
-        alignItems: 'center',
-        justifyContent: 'center',
-    },
-    audioContent: { flex: 1, justifyContent: 'center' },
-    audioText: { color: colors.text, fontSize: 13, marginBottom: 2 },
-    timestamp: { fontSize: 9, color: colors.textMuted, fontFamily: 'monospace' },
-    transcriptionBlock: {
-        flexDirection: 'row',
-        alignItems: 'flex-start',
-        gap: 4,
-        marginTop: 6,
-        paddingTop: 6,
-        borderTopWidth: 1,
-        borderTopColor: colors.borderSubtle,
-    },
-    transcriptionText: {
-        flex: 1,
-        fontSize: 11,
-        color: colors.textSecondary,
-        fontStyle: 'italic',
-        lineHeight: 16,
-    },
+        // ── Audio ─────────────────────────────────────────────
+        audioEntry: {
+            flexDirection: 'row',
+            backgroundColor: colors.bgCard,
+            borderRadius: 14,
+            padding: 12,
+            gap: 12,
+        },
+        audioIcon: {
+            width: 38,
+            height: 38,
+            borderRadius: 19,
+            backgroundColor: `${colors.accent}26`,
+            alignItems: 'center',
+            justifyContent: 'center',
+        },
+        audioContent: { flex: 1, justifyContent: 'center' },
+        audioText: { color: colors.text, fontSize: 13, marginBottom: 2 },
+        timestamp: { fontSize: 9, color: colors.textMuted, fontFamily: 'monospace' },
+        playingIndicator: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 2,
+            paddingLeft: 8,
+        },
+        playingBar: {
+            width: 3,
+            borderRadius: 2,
+            backgroundColor: colors.accent,
+        },
+        transcriptionBlock: {
+            flexDirection: 'row',
+            alignItems: 'flex-start',
+            gap: 4,
+            marginTop: 6,
+            paddingTop: 6,
+            borderTopWidth: 1,
+            borderTopColor: colors.borderSubtle,
+        },
+        transcriptionText: {
+            flex: 1,
+            fontSize: 11,
+            color: colors.textSecondary,
+            fontStyle: 'italic',
+            lineHeight: 16,
+        },
 
-    // ── Typing Indicator ──────────────────────────────────
-    typingIndicator: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        paddingHorizontal: 2,
-        paddingVertical: 10,
-        gap: 8,
-    },
-    typingDots: { flexDirection: 'row', gap: 4 },
-    typingDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: colors.textMuted },
+        // ── Typing Indicator ──────────────────────────────────
+        typingIndicator: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            paddingHorizontal: 2,
+            paddingVertical: 10,
+            gap: 8,
+        },
+        typingDots: { flexDirection: 'row', gap: 4 },
+        typingDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: colors.textMuted },
 
-    // ── Footer ────────────────────────────────────────────
-    footer: {
-        backgroundColor: colors.bg,
-        borderTopWidth: 1,
-        borderTopColor: colors.border,
-        paddingHorizontal: 12,
-        paddingTop: 10,
-        paddingBottom: 32,
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 10,
-    },
-    inputContainer: {
-        flex: 1,
-        flexDirection: 'row',
-        alignItems: 'center',
-        backgroundColor: colors.bgCard,
-        borderRadius: 24,
-        paddingHorizontal: 4,
-        borderWidth: 1,
-        borderColor: colors.borderStrong,
-    },
-    attachButton: {
-        padding: 10,
-    },
-    micButton: {
-        padding: 10,
-    },
-    input: {
-        flex: 1,
-        color: colors.text,
-        paddingHorizontal: 8,
-        paddingVertical: 12,
-        fontSize: 14,
-    },
-    sendButton: {
-        width: 44,
-        height: 44,
-        borderRadius: 22,
-        backgroundColor: colors.accent,
-        justifyContent: 'center',
-        alignItems: 'center',
-    },
+        // ── Footer ────────────────────────────────────────────
+        footer: {
+            backgroundColor: colors.bg,
+            borderTopWidth: 1,
+            borderTopColor: colors.border,
+            paddingHorizontal: 12,
+            paddingTop: 10,
+            paddingBottom: 32,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 10,
+        },
+        inputContainer: {
+            flex: 1,
+            flexDirection: 'row',
+            alignItems: 'center',
+            backgroundColor: colors.bgCard,
+            borderRadius: 24,
+            paddingHorizontal: 4,
+            borderWidth: 1,
+            borderColor: colors.borderStrong,
+        },
+        attachButton: {
+            padding: 10,
+        },
+        micButton: {
+            width: 40,
+            height: 40,
+            borderRadius: 20,
+            alignItems: 'center',
+            justifyContent: 'center',
+        },
+        micButtonActive: {
+            backgroundColor: '#ef4444',
+            shadowColor: '#ef4444',
+            shadowOffset: { width: 0, height: 0 },
+            shadowOpacity: 0.5,
+            shadowRadius: 8,
+            elevation: 6,
+        },
+        recordingTooltip: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 6,
+            paddingVertical: 6,
+            backgroundColor: '#ef444418',
+            borderTopWidth: 1,
+            borderTopColor: '#ef444430',
+        },
+        recordingDot: {
+            width: 7,
+            height: 7,
+            borderRadius: 3.5,
+            backgroundColor: '#ef4444',
+        },
+        recordingTooltipText: {
+            fontSize: 11,
+            fontWeight: '600',
+            color: '#ef4444',
+            letterSpacing: 0.4,
+        },
+        input: {
+            flex: 1,
+            color: colors.text,
+            paddingHorizontal: 8,
+            paddingVertical: 12,
+            fontSize: 14,
+        },
+        sendButton: {
+            width: 44,
+            height: 44,
+            borderRadius: 22,
+            backgroundColor: colors.accent,
+            justifyContent: 'center',
+            alignItems: 'center',
+        },
 
-    // ── Intake Menu ───────────────────────────────────────
-    intakeContainer: { flex: 1, backgroundColor: colors.bg },
-    intakeHeader: { padding: 24, paddingTop: 60, borderBottomWidth: 1, borderColor: colors.border },
-    intakeTitle: { fontSize: 24, fontWeight: '900', color: colors.text, marginBottom: 8 },
-    intakeSub: { fontSize: 13, color: colors.textSecondary, lineHeight: 20 },
-    intakeScroll: {
-        padding: 16,
-        paddingBottom: 40,
-        flexDirection: 'row',
-        flexWrap: 'wrap',
-        justifyContent: 'space-between',
-    },
-    intakeCard: {
-        width: '48%',
-        backgroundColor: colors.bgCard,
-        borderRadius: 16,
-        padding: 16,
-        borderWidth: 1,
-        borderColor: colors.borderStrong,
-        marginBottom: 12,
-        alignItems: 'center',
-        justifyContent: 'center',
-    },
-    intakeCardTitle: { fontSize: 14, fontWeight: '700', color: colors.text, textAlign: 'center' },
-    intakeCancelBtn: { padding: 20, alignItems: 'center', borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.bgTertiary },
-    intakeCancelText: { color: colors.textMuted, fontSize: 16, fontWeight: '700' },
+        // ── Intake Menu ───────────────────────────────────────
+        intakeContainer: { flex: 1, backgroundColor: colors.bg },
+        intakeHeader: { padding: 24, paddingTop: 60, borderBottomWidth: 1, borderColor: colors.border },
+        intakeTitle: { fontSize: 24, fontWeight: '900', color: colors.text, marginBottom: 8 },
+        intakeSub: { fontSize: 13, color: colors.textSecondary, lineHeight: 20 },
+        intakeScroll: {
+            padding: 16,
+            paddingBottom: 40,
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            justifyContent: 'space-between',
+        },
+        intakeCard: {
+            width: '48%',
+            backgroundColor: colors.bgCard,
+            borderRadius: 16,
+            padding: 16,
+            borderWidth: 1,
+            borderColor: colors.borderStrong,
+            marginBottom: 12,
+            alignItems: 'center',
+            justifyContent: 'center',
+        },
+        intakeCardTitle: { fontSize: 14, fontWeight: '700', color: colors.text, textAlign: 'center' },
+        intakeCancelBtn: { padding: 20, alignItems: 'center', borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.bgTertiary },
+        intakeCancelText: { color: colors.textMuted, fontSize: 16, fontWeight: '700' },
 
-    // ── Suggested replies header ──────────────────────────
-    suggestedHeader: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        marginBottom: 8,
-    },
-    aiThinkingPill: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 4,
-        backgroundColor: colors.isDark ? '#1e1b4b' : '#ede9fe',
-        borderRadius: 10,
-        paddingHorizontal: 7,
-        paddingVertical: 2,
-    },
-    aiThinkingText: {
-        color: colors.accentPurple,
-        fontSize: 10,
-        fontWeight: '600',
-    },
+        // ── Suggested replies header ──────────────────────────
+        suggestedHeader: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            marginBottom: 8,
+        },
+        aiThinkingPill: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+            backgroundColor: colors.isDark ? '#1e1b4b' : '#ede9fe',
+            borderRadius: 10,
+            paddingHorizontal: 7,
+            paddingVertical: 2,
+        },
+        aiThinkingText: {
+            color: colors.accentPurple,
+            fontSize: 10,
+            fontWeight: '600',
+        },
 
-    // ── AI context banner ─────────────────────────────────
-    aiContextBanner: {
-        marginTop: 10,
-        backgroundColor: colors.isDark ? '#0f0e2a' : '#f5f3ff',
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: colors.isDark ? '#312e81' : '#ddd6fe',
-        padding: 10,
-    },
-    aiContextHeader: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 5,
-        marginBottom: 4,
-    },
-    aiContextLabel: {
-        color: colors.accentPurple,
-        fontSize: 9,
-        fontWeight: '700',
-        letterSpacing: 1.2,
-    },
-    aiContextSummary: {
-        color: colors.isDark ? '#c7d2fe' : '#4f46e5',
-        fontSize: 12,
-        lineHeight: 17,
-        marginBottom: 6,
-    },
-    aiContextFacts: {
-        gap: 2,
-    },
-    aiContextFact: {
-        flexDirection: 'row',
-        gap: 4,
-    },
-    aiContextFactDot: {
-        color: colors.accentPurple,
-        fontSize: 13,
-        lineHeight: 17,
-    },
-    aiContextFactText: {
-        color: colors.textSecondary,
-        fontSize: 11,
-        lineHeight: 17,
-        flex: 1,
-    },
-    mediaImage: {
-        width: 220,
-        height: 160,
-        borderRadius: 12,
-        marginBottom: 4,
-    },
-    videoPlaceholder: {
-        width: 220,
-        height: 120,
-        borderRadius: 12,
-        backgroundColor: `${colors.accent}1A`,
-        borderWidth: 1,
-        borderColor: `${colors.accent}40`,
-        alignItems: 'center',
-        justifyContent: 'center',
-        gap: 8,
-        marginBottom: 4,
-    },
-    videoPlaceholderText: {
-        color: colors.textSecondary,
-        fontSize: 11,
-        maxWidth: 180,
-    },
-    liveTranscriptBubble: {
-        backgroundColor: colors.isDark ? 'rgba(30, 58, 138, 0.1)' : 'rgba(239,68,68,0.05)',
-        borderColor: `${colors.accentRed}33`,
-        borderWidth: 1,
-    },
-    liveTranscriptHeader: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 4,
-        marginBottom: 4,
-    },
-    liveTranscriptLabel: {
-        fontSize: 9,
-        fontWeight: '800',
-        color: colors.accentRed,
-        letterSpacing: 1,
-    },
-    liveTranscriptText: {
-        color: colors.isDark ? '#fca5a5' : colors.accentRed,
-        fontSize: 12,
-        lineHeight: 20,
-        fontStyle: 'italic',
-    },
+        // ── AI context banner ─────────────────────────────────
+        aiContextBanner: {
+            marginTop: 10,
+            backgroundColor: colors.isDark ? '#0f0e2a' : '#f5f3ff',
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: colors.isDark ? '#312e81' : '#ddd6fe',
+            padding: 10,
+        },
+        aiContextHeader: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            marginBottom: 4,
+        },
+        aiContextLabel: {
+            color: colors.accentPurple,
+            fontSize: 9,
+            fontWeight: '700',
+            letterSpacing: 1.2,
+        },
+        aiContextSummary: {
+            color: colors.isDark ? '#c7d2fe' : '#4f46e5',
+            fontSize: 12,
+            lineHeight: 17,
+            marginBottom: 6,
+        },
+        aiContextFacts: {
+            gap: 2,
+        },
+        aiContextFact: {
+            flexDirection: 'row',
+            gap: 4,
+        },
+        aiContextFactDot: {
+            color: colors.accentPurple,
+            fontSize: 13,
+            lineHeight: 17,
+        },
+        aiContextFactText: {
+            color: colors.textSecondary,
+            fontSize: 11,
+            lineHeight: 17,
+            flex: 1,
+        },
+        mediaImage: {
+            width: 220,
+            height: 160,
+            borderRadius: 12,
+            marginBottom: 4,
+        },
+        videoPlaceholder: {
+            width: 220,
+            height: 120,
+            borderRadius: 12,
+            backgroundColor: `${colors.accent}1A`,
+            borderWidth: 1,
+            borderColor: `${colors.accent}40`,
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 8,
+            marginBottom: 4,
+        },
+        videoPlaceholderText: {
+            color: colors.textSecondary,
+            fontSize: 11,
+            maxWidth: 180,
+        },
+        liveTranscriptBubble: {
+            backgroundColor: colors.isDark ? 'rgba(30, 58, 138, 0.1)' : 'rgba(239,68,68,0.05)',
+            borderColor: `${colors.accentRed}33`,
+            borderWidth: 1,
+        },
+        liveTranscriptHeader: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+            marginBottom: 4,
+        },
+        liveTranscriptLabel: {
+            fontSize: 9,
+            fontWeight: '800',
+            color: colors.accentRed,
+            letterSpacing: 1,
+        },
+        liveTranscriptText: {
+            color: colors.isDark ? '#fca5a5' : colors.accentRed,
+            fontSize: 12,
+            lineHeight: 20,
+            fontStyle: 'italic',
+        },
     });
 }
 

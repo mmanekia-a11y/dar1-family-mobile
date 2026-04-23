@@ -150,10 +150,17 @@ export async function apiRequest<T>(
                     return apiRequest<T>(endpoint, { ...options, _retried: true });
                 }
                 await clearTokens();
+                _onSessionExpired?.();
                 throw new ApiError('Session expired. Please login again.', 401);
             }
 
-            throw new ApiError(data?.error || data?.detail || `Request failed (${response.status})`, response.status);
+            const rawError = data?.error ?? data?.detail;
+            const errorMessage =
+                typeof rawError === 'string' ? rawError :
+                Array.isArray(rawError) ? rawError.map((e: any) => e?.msg ?? JSON.stringify(e)).join('; ') :
+                rawError?.message ?? JSON.stringify(rawError) ??
+                `Request failed (${response.status})`;
+            throw new ApiError(errorMessage, response.status);
         }
 
         // Unwrap successResponse if present
@@ -174,6 +181,16 @@ export async function apiRequest<T>(
         isOnline = false;
         throw new ApiError('Network error. Working in offline mode.', 0);
     }
+}
+
+// ── Session Expiry Callback ─────────────────────────────
+
+// AuthContext registers this so apiClient can trigger a forced logout
+// when a token is invalid and refresh fails.
+let _onSessionExpired: (() => void) | null = null;
+
+export function setSessionExpiredHandler(handler: () => void): void {
+    _onSessionExpired = handler;
 }
 
 // ── Token Refresh ───────────────────────────────────────

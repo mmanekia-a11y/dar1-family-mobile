@@ -84,11 +84,13 @@ async function registerBackendCall(
     toNumber: string,
     incidentId?: string | null,
     sessionId?: string | null,
+    callType?: string | null,
 ): Promise<string> {
     const payload = {
         to_number: toNumber,
         ...(incidentId ? { incident_id: incidentId } : {}),
         ...(sessionId  ? { session_id: sessionId }  : {}),
+        ...(callType   ? { call_type: callType }    : {}),
     };
     logger.info('[TwilioVoice] POST /voice/browser-call payload:', payload);
     const jwt = await getAccessToken();
@@ -119,6 +121,7 @@ export interface MakeVoiceCallOptions {
     toNumber: string;
     incidentId?: string | null;
     sessionId?: string | null;
+    callType?: string | null;
 }
 
 /**
@@ -126,8 +129,8 @@ export interface MakeVoiceCallOptions {
  * Returns the active Call object — callers can attach event listeners to it
  * (e.g. call.on('disconnected', ...) to update UI state).
  */
-export async function makeVoiceCall({ toNumber, incidentId, sessionId }: MakeVoiceCallOptions) {
-    logger.info('[TwilioVoice] makeVoiceCall start — to:', toNumber, 'incidentId:', incidentId, 'sessionId:', sessionId);
+export async function makeVoiceCall({ toNumber, incidentId, sessionId, callType }: MakeVoiceCallOptions) {
+    logger.info('[TwilioVoice] makeVoiceCall start — to:', toNumber, 'incidentId:', incidentId, 'sessionId:', sessionId, 'callType:', callType);
 
     // 0. Microphone permission (Android only — iOS uses Info.plist entitlement)
     await ensureMicPermission();
@@ -136,7 +139,7 @@ export async function makeVoiceCall({ toNumber, incidentId, sessionId }: MakeVoi
     const token = await fetchVoiceToken();
 
     // 2. Register on backend — creates the call record and enables recording
-    const callId = await registerBackendCall(toNumber, incidentId, sessionId);
+    const callId = await registerBackendCall(toNumber, incidentId, sessionId, callType);
     logger.info('[TwilioVoice] backend call registered, call_id:', callId);
 
     // 2b. Warm up the backend so Twilio's TwiML webhook doesn't hit a cold

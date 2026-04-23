@@ -23,7 +23,8 @@ import Voice, {
     SpeechErrorEvent,
 } from '@react-native-voice/voice';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { getTopScoreEvent, type ScoreEvent } from './safeScoreEngine';
+import { analyzeTranscriptWithAI, type ScoreEvent } from './safeScoreEngine';
+import { safeVoiceStart, safeVoiceStop } from './voiceMutex';
 // import Geolocation from '@react-native-community/geolocation';
 
 // ── Constants ───────────────────────────────────────────
@@ -56,7 +57,6 @@ const PANIC_COOLDOWN_MS = 60_000;
 
 export class BackgroundListener {
     private isListening = false;
-    private suspended = false;
     private panicPhrases: string[] = DEFAULT_PANIC_PHRASES;
     private onPanicDetected: PanicCallback | null = null;
     private onStatusChange: StatusCallback | null = null;
@@ -66,10 +66,11 @@ export class BackgroundListener {
     private consecutiveErrors = 0;
     private maxConsecutiveErrors = 5;
     private lastPanicAt = 0;
+    private isSuspended = false;
     // Per-phrase cooldown: prevents the same keyword from firing the score
     // callback multiple times from partial/final result events in one utterance.
     private lastScoreFireAt: Map<string, number> = new Map();
-    private readonly SCORE_COOLDOWN_MS = 10_000;
+    private readonly SCORE_COOLDOWN_MS = 5_000;
 
     constructor() {
         this.setupVoiceHandlers();
@@ -91,6 +92,12 @@ export class BackgroundListener {
         this.onTranscript = onTranscript || null;
         this.onScoreChange = onScoreChange || null;
 
+        // Re-register Voice handlers — TimelineScreen overwrites them with its own
+        // handlers when it mounts. Re-registering here ensures this listener owns
+        // the Voice callbacks whenever SafeMode is active.
+        this.isSuspended = false;
+        this.setupVoiceHandlers();
+
         await this.loadPhrases();
         await this.startListening();
     }
@@ -104,9 +111,19 @@ export class BackgroundListener {
             clearTimeout(this.restartTimer);
             this.restartTimer = null;
         }
+        // Release ownership of the Voice callbacks so the next owner (e.g.
+        // TimelineScreen) gets a clean slate with no stale handlers pointing
+        // back into ShiftMode state.
+        // @ts-ignore — release ownership so the next screen gets a clean slate
+        Voice.onSpeechResults = null;
+        // @ts-ignore
+        Voice.onSpeechPartialResults = null;
+        // @ts-ignore
+        Voice.onSpeechError = null;
+        // @ts-ignore
+        Voice.onSpeechEnd = null;
         try {
-            await Voice.stop();
-            await Voice.destroy();
+            await safeVoiceStop();
         } catch (e) {
             // Ignore errors during cleanup
         }
@@ -114,28 +131,27 @@ export class BackgroundListener {
     }
 
     /**
-     * Temporarily release the microphone (e.g. while the audio recorder is active).
-     * The listener will resume automatically when resume() is called.
+     * Temporarily stop the mic so another recorder can use it.
+     * Does not change isListening — resume() will restart Voice.
      */
     async suspend(): Promise<void> {
-        if (this.suspended) return;
-        this.suspended = true;
+        if (this.isSuspended) return;
+        this.isSuspended = true;
         if (this.restartTimer) {
             clearTimeout(this.restartTimer);
             this.restartTimer = null;
         }
         try {
-            await Voice.stop();
-            await Voice.destroy();
+            await safeVoiceStop();
         } catch { /* ignore */ }
     }
 
     /**
-     * Resume listening after a suspend(). No-op if not suspended.
+     * Resume listening after a suspend(). No-op if not suspended or not active.
      */
     async resume(): Promise<void> {
-        if (!this.suspended) return;
-        this.suspended = false;
+        if (!this.isSuspended) return;
+        this.isSuspended = false;
         if (this.isListening) {
             await this.startListening();
         }
@@ -197,8 +213,6 @@ export class BackgroundListener {
     }
 
     private setupVoiceHandlers(): void {
-        Voice.onSpeechStart = () => { };
-        Voice.onSpeechVolumeChanged = () => { };
         Voice.onSpeechResults = this.handleSpeechResults.bind(this);
         Voice.onSpeechPartialResults = this.handlePartialResults.bind(this);
         Voice.onSpeechError = this.handleSpeechError.bind(this);
@@ -210,7 +224,11 @@ export class BackgroundListener {
             this.isListening = true;
             this.consecutiveErrors = 0; // reset on every successful start
             this.onStatusChange?.('listening');
-            await Voice.start('en-US');
+            // Re-register right before starting — Voice.destroy() (called by stop()
+            // or scheduleRestart) may have nullified these properties, so we always
+            // set them immediately before Voice.start() to guarantee they're in place.
+            this.setupVoiceHandlers();
+            await safeVoiceStart('en-US');
         } catch (error) {
             console.warn('[BackgroundListener] Failed to start:', error);
             this.scheduleRestart(true);
@@ -225,7 +243,7 @@ export class BackgroundListener {
      * A successful restart resets the consecutive error counter.
      */
     private scheduleRestart(isError = false): void {
-        if (!this.isListening || this.suspended) return;
+        if (!this.isListening || this.isSuspended) return;
 
         if (isError) {
             this.consecutiveErrors++;
@@ -246,7 +264,9 @@ export class BackgroundListener {
         if (this.restartTimer) clearTimeout(this.restartTimer);
         this.restartTimer = setTimeout(async () => {
             if (this.isListening) {
-                try { await Voice.destroy(); } catch { /* ignore */ }
+                // safeVoiceStart already tears down any existing session while holding
+                // the lock — calling safeVoiceStop first would release the lock early
+                // and open a window for another screen to interleave.
                 await this.startListening();
             }
         }, delay);
@@ -260,15 +280,16 @@ export class BackgroundListener {
             const topResult = results[0];
             this.onTranscript?.(topResult);
 
-            const scoreEvent = getTopScoreEvent(topResult);
-            if (scoreEvent) {
-                const now = Date.now();
-                const lastFired = this.lastScoreFireAt.get(scoreEvent.matchedPhrase) ?? 0;
-                if (now - lastFired >= this.SCORE_COOLDOWN_MS) {
-                    this.lastScoreFireAt.set(scoreEvent.matchedPhrase, now);
-                    this.onScoreChange?.(scoreEvent);
+            analyzeTranscriptWithAI(topResult).then((scoreEvent) => {
+                if (scoreEvent) {
+                    const now = Date.now();
+                    const lastFired = this.lastScoreFireAt.get(scoreEvent.matchedPhrase) ?? 0;
+                    if (now - lastFired >= this.SCORE_COOLDOWN_MS) {
+                        this.lastScoreFireAt.set(scoreEvent.matchedPhrase, now);
+                        this.onScoreChange?.(scoreEvent);
+                    }
                 }
-            }
+            }).catch((e) => console.warn('[BackgroundListener] Score analysis failed:', e));
         }
         for (const text of results) {
             this.checkForPanicPhrase(text);
@@ -302,6 +323,7 @@ export class BackgroundListener {
      */
     private checkForPanicPhrase(text: string): void {
         const normalizedText = text.toLowerCase().trim();
+        console.log(`[BackgroundListener] Heard: "${text}"`);
 
         // Check for stop phrase
         if (normalizedText.includes('stop mantle background listener')) {

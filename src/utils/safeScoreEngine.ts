@@ -1,11 +1,14 @@
 /**
  * Safe Score Engine
  *
- * Analyzes a speech transcript and returns a score delta (positive = more
- * dangerous, negative = safer) based on weighted keyword matching.
+ * Analyzes a speech transcript and returns a score delta (positive = safer,
+ * negative = more dangerous) using Claude AI for contextual understanding.
+ * Falls back to keyword matching if the AI call fails.
  *
  * Used by BackgroundListener to drive the danger score on ShiftModeScreen.
  */
+
+import { apiRequest } from './apiClient';
 
 // ── Keyword Tables ────────────────────────────────────────
 
@@ -18,8 +21,13 @@ const DANGER_KEYWORDS: { phrase: string; delta: number; label: string }[] = [
     { phrase: 'knife',              delta: -30, label: 'Weapon mentioned' },
     { phrase: 'weapon',             delta: -30, label: 'Weapon mentioned' },
     { phrase: 'armed',              delta: -25, label: 'Person reported armed' },
-    { phrase: 'shooting',           delta: -35, label: 'Shooting reported' },
-    { phrase: 'shot',               delta: -30, label: 'Shot reported' },
+    { phrase: 'shoot',              delta: -35, label: 'Shooting threat' },
+    { phrase: 'about to shoot',    delta: -38, label: 'Imminent shooting threat' },
+    { phrase: 'going to shoot',    delta: -38, label: 'Imminent shooting threat' },
+    { phrase: 'gonna shoot',       delta: -38, label: 'Imminent shooting threat' },
+    { phrase: 'shooting',          delta: -35, label: 'Shooting reported' },
+    { phrase: 'shot',              delta: -30, label: 'Shot reported' },
+    { phrase: 'shoots',            delta: -35, label: 'Shooting reported' },
     // Physical threat
     { phrase: 'threatening me',     delta: -22, label: 'Direct threat reported' },
     { phrase: 'threatening',        delta: -18, label: 'Threat reported' },
@@ -162,4 +170,61 @@ export function getTopScoreEvent(transcript: string): ScoreEvent | null {
     return events.reduce((best, e) =>
         Math.abs(e.delta) > Math.abs(best.delta) ? e : best
     );
+}
+
+/**
+ * AI-powered transcript analysis using Claude.
+ * Returns a ScoreEvent if the transcript meaningfully indicates danger or safety,
+ * null if neutral. Falls back to keyword matching if the API call fails.
+ */
+export async function analyzeTranscriptWithAI(transcript: string): Promise<ScoreEvent | null> {
+    if (!transcript.trim()) return null;
+
+    try {
+        const prompt = `You are a lone-worker safety AI. A field worker's speech has been transcribed. Assess whether it indicates danger, safety, or is neutral.
+
+Transcript: "${transcript}"
+
+Respond ONLY with valid JSON (no markdown, no extra text):
+{
+  "delta": <integer from -40 to 20; negative = more dangerous, positive = safer, 0 = neutral>,
+  "direction": "danger" | "safe" | "neutral",
+  "label": "<brief reason, e.g. 'Weapon mentioned' or 'Worker confirmed safe'>",
+  "significant": <true if |delta| >= 8 and the signal is clear, false if ambiguous or neutral>
+}
+
+Guidelines:
+- Physical threats, weapons, fear, confinement, requests for help → negative delta
+- Explicit safety confirmation, de-escalation, leaving safely → positive delta
+- Casual or ambiguous conversation → delta 0, significant false
+- Only set significant:true when the intent is clear`;
+
+        console.log('[SafeScore] Sending prompt:', prompt);
+
+        const response = await apiRequest<{ text: string }>('/ai/prompt', {
+            method: 'POST',
+            body: { prompt },
+        });
+
+        console.log('[SafeScore] Raw response:', JSON.stringify(response));
+
+        const text: string = (response as any)?.text ?? '';
+        const jsonMatch = text.match(/\{[\s\S]*\}/);
+        if (!jsonMatch) return getTopScoreEvent(transcript);
+
+        const parsed = JSON.parse(jsonMatch[0]);
+        console.log(`[SafeScore] AI understood → direction: ${parsed.direction}, delta: ${parsed.delta}, label: "${parsed.label}", significant: ${parsed.significant}`);
+        if (!parsed.significant || parsed.delta === 0) return null;
+
+        return {
+            delta: Math.max(-40, Math.min(20, Math.round(parsed.delta))),
+            direction: parsed.direction === 'safe' ? 'safe' : 'danger',
+            label: parsed.label || 'AI safety analysis',
+            matchedPhrase: 'ai_analysis',
+            transcript,
+        };
+    } catch (e) {
+        console.warn('[SafeScore] AI analysis failed, falling back to keywords:', e);
+        return getTopScoreEvent(transcript);
+    }
 }

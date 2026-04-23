@@ -47,6 +47,10 @@ export interface BackendIncident {
     initiated_at: string;
     resolved_at?: string;
     resolved_by?: string;
+    /** One-time severity score from the classify call. Null until classified. */
+    incident_safe_score: number | null;
+    /** Band for incident_safe_score: 'green' | 'amber' | 'red'. Null until classified. */
+    incident_safe_score_band: string | null;
 }
 
 /** Maps backend emergency_type → mobile IncidentCategory */
@@ -226,7 +230,8 @@ export async function addAIMessage(
     messageType: 'ai_advice' | 'ai_action' = 'ai_advice',
     metadata?: Record<string, any>,
 ): Promise<void> {
-    if (!getIsOnline()) return;
+    const isBackendId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(incidentId);
+    if (!getIsOnline() || !isBackendId) return;
     try {
         await apiRequest(`/incidents/${incidentId}/messages`, {
             method: 'POST',

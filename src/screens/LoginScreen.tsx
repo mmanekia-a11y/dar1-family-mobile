@@ -83,11 +83,11 @@ export default function LoginScreen({ navigation }: Props) {
         >
             <StatusBar barStyle={colors.statusBar} />
 
-            <View style={styles.header}>
+            {/* <View style={styles.header}>
                 <TouchableOpacity onPress={handleCancel} style={styles.cancelButton}>
                     <Icon name="close" size={24} color={colors.textSecondary} />
                 </TouchableOpacity>
-            </View>
+            </View> */}
 
             <View style={styles.content}>
                 <View style={styles.branding}>

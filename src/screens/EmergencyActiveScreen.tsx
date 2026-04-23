@@ -12,6 +12,9 @@ import {
 import Icon from 'react-native-vector-icons/MaterialIcons';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { RootStackParamList } from '../../App';
+import { StackActions } from '@react-navigation/native';
+import { workerCloseIncident } from '../utils/incidentApi';
+import { clearActiveIncidentScreen } from '../utils/storage';
 import { call911 } from '../utils/emergencyCall';
 import { Call } from '@twilio/voice-react-native-sdk';
 import { triggerSOS } from '../utils/sosApi';
@@ -21,6 +24,7 @@ import {
     getActiveSessionId,
 } from '../utils/monitoringService';
 import Geolocation from '@react-native-community/geolocation';
+import Config from 'react-native-config';
 import { useTheme } from '../contexts/ThemeContext';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'EmergencyActive'>;
@@ -34,11 +38,13 @@ function StatusRow({
     label,
     active,
     loading = false,
+    colors,
 }: {
     icon: string;
     label: string;
     active: boolean;
     loading?: boolean;
+    colors: ReturnType<typeof import('../contexts/ThemeContext').useTheme>['colors'];
 }) {
     const dotOpacity = useRef(new Animated.Value(1)).current;
 
@@ -60,15 +66,14 @@ function StatusRow({
                 <Icon
                     name={active ? 'check-circle' : 'radio-button-unchecked'}
                     size={18}
-                    color={active ? '#10b981' : '#334155'}
+                    color={active ? colors.accentGreen : colors.borderStrong}
                 />
             </Animated.View>
-            <Text style={[srStyles.statusLabel, active && srStyles.statusLabelActive]}>{label}</Text>
+            <Text style={[srStyles.statusLabel, { color: active ? colors.text : colors.textMuted }]}>{label}</Text>
         </View>
     );
 }
 
-// Static styles for the sub-component (it doesn't receive colors so we keep simple dark values)
 const srStyles = StyleSheet.create({
     statusRow: {
         flexDirection: 'row',
@@ -76,19 +81,18 @@ const srStyles = StyleSheet.create({
         gap: 14,
     },
     statusLabel: {
-        color: '#64748b',
         fontSize: 15,
         fontWeight: '600',
     },
     statusLabelActive: {
-        color: '#f8fafc',
+        fontWeight: '600',
     },
 });
 
 // ── Main Screen ───────────────────────────────────────────
 
 export default function EmergencyActiveScreen({ route, navigation }: Props) {
-    const { sessionId } = route.params;
+    const { sessionId, fromScreen, locationOverride } = route.params;
     const { colors } = useTheme();
     const styles = useMemo(() => makeStyles(colors), [colors]);
 
@@ -98,6 +102,7 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
     const [locationShared, setLocationShared] = useState(false);
     const [incidentId, setIncidentId] = useState<string | null>(null);
     const [incidentNumber, setIncidentNumber] = useState<string | null>(null);
+    const [locationLabel, setLocationLabel] = useState<string | null>(locationOverride ?? null);
 
     const incidentIdRef = useRef<string | null>(null);
     const activeCallRef = useRef<Call | null>(null);
@@ -132,6 +137,29 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
         };
     }, [pulseAnim, wave1, wave2, wave3]);
 
+    // ── Location ──────────────────────────────────────────
+    useEffect(() => {
+        if (locationOverride) return; // already have the label from LoneWorker
+        Geolocation.getCurrentPosition(
+            async (pos) => {
+                const { latitude, longitude } = pos.coords;
+                try {
+                    const res = await fetch(
+                        `https://maps.googleapis.com/maps/api/geocode/json?latlng=${latitude},${longitude}&key=${Config.GOOGLE_MAPS_API_KEY}`
+                    );
+                    const data = await res.json();
+                    if (data.status === 'OK' && data.results?.[0]) {
+                        const label = data.results[0].formatted_address
+                            .split(',').slice(0, 2).join(',').trim();
+                        if (label) setLocationLabel(label);
+                    }
+                } catch { /* silently ignore */ }
+            },
+            () => { },
+            { enableHighAccuracy: true, timeout: 8000 },
+        );
+    }, []);
+
     // ── Emergency Initialization ──────────────────────────
     useEffect(() => {
         let mounted = true;
@@ -142,27 +170,28 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
 
             // 1. Place the call via backend → Twilio (falls back to native dialer if needed).
             //    Twilio handles call recording server-side.
-            // const callResult = await call911(sid);
+            const callResult = await call911(sid);
             if (!mounted) return;
 
-            //setCallMethod(callResult.method);
-            //if (callResult.callSid) setCallSid(callResult.callSid);
-            // if (callResult.call) {
-            //     activeCallRef.current = callResult.call;
-            //     callResult.call.on(Call.Event.Disconnected, () => {
-            //         if (!mounted) return;
-            //         navigation.navigate('LoneWorker');
-            //     });
-            // }
+            setCallMethod(callResult.method);
+            if (callResult.callSid) setCallSid(callResult.callSid);
+            if (callResult.call) {
+                activeCallRef.current = callResult.call;
+                callResult.call.on(Call.Event.Disconnected, () => {
+                    if (!mounted) return;
+                    console.log('Call disconnected');
+                    navigation.goBack();
+                });
+            }
 
             // If the backend already notified the commander (common when Twilio is used),
             // mark that immediately.
-            // if (callResult.commanderNotified) setCommanderNotified(true);
-            // if (callResult.incidentId) {
-            //     incidentIdRef.current = callResult.incidentId;
-            //     setIncidentId(callResult.incidentId);
-            //     setIncidentNumber(callResult.incidentNumber ?? callResult.incidentId);
-            // }
+            if (callResult.commanderNotified) setCommanderNotified(true);
+            if (callResult.incidentId) {
+                incidentIdRef.current = callResult.incidentId;
+                setIncidentId(callResult.incidentId);
+                setIncidentNumber(callResult.incidentNumber ?? callResult.incidentId);
+            }
 
             // 2. Share location
             Geolocation.getCurrentPosition(
@@ -240,14 +269,24 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
         });
     }, [incidentId, incidentNumber, navigation]);
 
-    const handleEndCall = useCallback(() => {
+    const handleEndCall = useCallback(async () => {
         activeCallRef.current?.disconnect();
+
+        if (incidentIdRef.current) {
+            await workerCloseIncident(incidentIdRef.current).catch(() => { });
+            clearActiveIncidentScreen();
+        }
+
         if (!activeCallRef.current) {
             // No SDK call object (backend-placed call) — navigate immediately.
-            navigation.goBack();
+            if (fromScreen === 'ShiftMode') {
+                navigation.dispatch(StackActions.pop(2));
+            } else {
+                navigation.goBack();
+            }
         }
         // If SDK call is active, the Disconnected event fires and navigates.
-    }, [navigation]);
+    }, [fromScreen, navigation]);
 
     // ── Render ────────────────────────────────────────────
     const callActive = callMethod !== null;
@@ -259,14 +298,14 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
             <View style={styles.header}>
                 <View style={styles.headerRow1}>
                     <TouchableOpacity onPress={handleEndCall} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
-                        <Icon name="arrow-back-ios" size={20} color="#64748b" style={{ marginLeft: 4 }} />
+                        <Icon name="arrow-back-ios" size={20} color={colors.textMuted} style={{ marginLeft: 4 }} />
                     </TouchableOpacity>
                     <View style={styles.headerRow1Center}>
                         <Text style={styles.statusLiveLabel}>Emergency Status</Text>
                         <View style={styles.statusDotRow}>
                             <View style={styles.statusLiveDot} />
                             <Text style={styles.statusLiveValue}>
-                                {callActive ? 'ACTIVE' : 'CONNECTING'}
+                                {callActive ? 'ACTIVE' : 'CONNECTING TO 911'}
                             </Text>
                         </View>
                     </View>
@@ -275,6 +314,13 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
 
                 {incidentNumber ? (
                     <Text style={styles.incidentIdLabel}>INCIDENT #{incidentNumber}</Text>
+                ) : null}
+
+                {locationLabel ? (
+                    <View style={styles.locationRow}>
+                        <Icon name="location-on" size={12} color="#f59e0b" />
+                        <Text style={styles.locationLabel} numberOfLines={1}>{locationLabel}</Text>
+                    </View>
                 ) : null}
 
                 {/* <View style={styles.headerRow3}>
@@ -321,9 +367,9 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
                         />
                     ))}
                     <Animated.View style={[styles.sosCircle, { transform: [{ scale: pulseAnim }] }]}>
-                        <Icon name="emergency" size={42} color="#fff" />
+                        <Text style={{ color: '#fff', fontSize: 22, fontWeight: '900', letterSpacing: 1 }}>911</Text>
                     </Animated.View>
-                    <Text style={[styles.sosLabel, { position: 'absolute', bottom: -10 }]}>SOS</Text>
+                    {/* <Text style={[styles.sosLabel, { position: 'absolute', bottom: -10 }]}>Call to 911 </Text> */}
                 </View>
 
                 <Text style={styles.subtitle}>
@@ -345,6 +391,7 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
                         label={callLabel()}
                         active={callActive}
                         loading={!callActive}
+                        colors={colors}
                     />
 
                     <View style={styles.statusDivider} />
@@ -354,6 +401,7 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
                         label={commanderNotified ? 'Commander oversight active' : 'Initiating commander link…'}
                         active={commanderNotified}
                         loading={!commanderNotified && callActive}
+                        colors={colors}
                     />
 
                     <View style={styles.statusDivider} />
@@ -363,6 +411,7 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
                         label="Precision location tracking"
                         active={locationShared}
                         loading={!locationShared && callActive}
+                        colors={colors}
                     />
                 </View>
 
@@ -426,6 +475,7 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         },
         headerRow1Center: {
             position: 'absolute',
+            top: 4,
             left: 0,
             right: 0,
             alignItems: 'center',
@@ -463,8 +513,21 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             fontFamily: 'System',
             fontWeight: '600',
             letterSpacing: 2,
-            marginBottom: 16,
+            marginTop: 10,
             textAlign: 'center',
+        },
+        locationRow: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 4,
+            marginTop: 12,
+        },
+        locationLabel: {
+            fontSize: 11,
+            color: '#f59e0b',
+            fontWeight: '600',
+            letterSpacing: 0.4,
         },
         headerRow3: {
             flexDirection: 'row',
@@ -476,28 +539,28 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             flexDirection: 'row',
             alignItems: 'center',
             gap: 8,
-            backgroundColor: '#1e293b80',
+            backgroundColor: colors.bgCard,
             borderWidth: 1,
-            borderColor: '#334155',
+            borderColor: colors.borderStrong,
             borderRadius: 12,
             paddingHorizontal: 12,
             paddingVertical: 6,
         },
         sensorPillActive: {
-            borderColor: '#059669',
-            backgroundColor: '#064e3b40',
+            borderColor: colors.accentGreen,
+            backgroundColor: `${colors.accentGreen}1A`,
         },
         sensorPillText: {
             fontSize: 11,
             fontWeight: '800',
-            color: '#64748b',
+            color: colors.textMuted,
             letterSpacing: 1,
         },
         sensorDot: {
             width: 6,
             height: 6,
             borderRadius: 3,
-            backgroundColor: '#334155',
+            backgroundColor: colors.borderStrong,
         },
 
         // ── Body ──────────────────────────────────────────────
@@ -608,12 +671,12 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             gap: 14,
         },
         statusLabel: {
-            color: '#64748b',
+            color: colors.textMuted,
             fontSize: 15,
             fontWeight: '600',
         },
         statusLabelActive: {
-            color: '#f8fafc',
+            color: colors.text,
         },
 
         // ── Call SID ──────────────────────────────────────────
@@ -634,14 +697,14 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             gap: 12,
         },
         chatBtn: {
-            backgroundColor: '#2563eb',
+            backgroundColor: colors.accent,
             borderRadius: 16,
             height: 60,
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'center',
             gap: 12,
-            shadowColor: '#2563eb',
+            shadowColor: colors.accent,
             shadowOpacity: 0.4,
             shadowRadius: 12,
             shadowOffset: { width: 0, height: 4 },
