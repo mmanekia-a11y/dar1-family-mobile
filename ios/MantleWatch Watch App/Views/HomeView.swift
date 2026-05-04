@@ -10,6 +10,7 @@ struct HomeView: View {
     @State private var triggered = false
     @State private var safeTapped = false
     @State private var helpTapped = false
+    @State private var showQueuedBanner = false
 
     private let holdDuration: Double = 1.2
 
@@ -23,15 +24,33 @@ struct HomeView: View {
                     safeModeButton
                     helpButton
                 }
+                // callNineOneOneButton
+
+                // Queued delivery banner — shown briefly after SOS sent while offline
+                if showQueuedBanner {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock.arrow.2.circlepath")
+                            .font(.system(size: 9))
+                        Text("Queued — will send when connected")
+                            .font(.system(size: 9, weight: .medium))
+                    }
+                    .foregroundColor(.yellow)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.yellow.opacity(0.15))
+                    .cornerRadius(6)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
             }
             .padding(5)
 
-            // Connectivity dot — top-right corner overlay, non-intrusive
+            // Connectivity dot — top-right corner
+            // Green = phone reachable, Yellow = session active but phone unreachable, Red = session inactive
             VStack {
                 HStack {
                     Spacer()
                     Circle()
-                        .fill(sessionManager.isSessionActivated ? Color.green : Color.red.opacity(0.8))
+                        .fill(connectivityColor)
                         .frame(width: 5, height: 5)
                         .padding(.top, 2)
                         .padding(.trailing, 4)
@@ -39,66 +58,68 @@ struct HomeView: View {
                 Spacer()
             }
         }
+        .animation(.easeInOut, value: sessionManager.isReachable)
         .animation(.easeInOut, value: sessionManager.isSessionActivated)
     }
 
-    // MARK: - 911 Button
+    // MARK: - Computed
+
+    /// Green = phone reachable in real-time
+    /// Yellow = WatchConnectivity session active but phone not currently reachable (messages will queue)
+    /// Red   = WatchConnectivity session not active at all
+    private var connectivityColor: Color {
+        if sessionManager.isReachable { return .green }
+        if sessionManager.isSessionActivated { return .yellow }
+        return .red.opacity(0.8)
+    }
+
+    // MARK: - SOS Button
 
     private var emergencyButton: some View {
         ZStack(alignment: .leading) {
+            // Base fill
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(triggered ? Color.green : Color(red: 0.6, green: 0.05, blue: 0.05))
+                .opacity(holdProgress > 0 && !triggered ? 0.3 : 1.0)
+
             // Hold progress fill
             GeometryReader { geo in
-                RoundedRectangle(cornerRadius: 14)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.orange, Color.red],
-                            startPoint: .leading, endPoint: .trailing
-                        )
-                    )
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color(red: 0.6, green: 0.05, blue: 0.05))
                     .frame(width: geo.size.width * holdProgress)
                     .animation(.linear(duration: holdDuration), value: holdProgress)
+                    .opacity(triggered ? 0 : 1)
             }
-
-            // Base fill
-            RoundedRectangle(cornerRadius: 14)
-                .fill(
-                    triggered
-                        ? LinearGradient(
-                            colors: [Color(red: 0.1, green: 0.72, blue: 0.3), Color(red: 0.05, green: 0.45, blue: 0.18)],
-                            startPoint: .leading, endPoint: .trailing)
-                        : LinearGradient(
-                            colors: [Color(red: 0.92, green: 0.1, blue: 0.1), Color(red: 0.6, green: 0, blue: 0)],
-                            startPoint: .leading, endPoint: .trailing)
-                )
-                .opacity(holdProgress > 0 && !triggered ? 0.35 : 1.0)
 
             // Label
             HStack {
                 Spacer()
-                if triggered {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 18, weight: .black))
-                        Text("Sent")
-                            .font(.system(size: 18, weight: .black, design: .rounded))
-                    }
-                    .foregroundColor(.white)
-                } else {
-                    HStack(alignment: .lastTextBaseline, spacing: 7) {
-                        Text("911")
-                            .font(.system(size: 28, weight: .black, design: .rounded))
-                            .foregroundColor(.white)
-                        Text("HOLD")
-                            .font(.system(size: 9, weight: .heavy))
-                            .foregroundColor(.white.opacity(0.55))
-                            .tracking(1.5)
+                Group {
+                    if triggered {
+                        VStack(spacing: 4) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 26, weight: .bold))
+                            Text("Sent")
+                                .font(.system(size: 14, weight: .bold, design: .rounded))
+                        }
+                        .foregroundColor(.white)
+                    } else {
+                        VStack(spacing: 1) {
+                            Text("SOS")
+                                .font(.system(size: 38, weight: .bold, design: .rounded))
+                                .foregroundColor(.white)
+                            Text("HOLD")
+                                .font(.system(size: 11, weight: .bold, design: .rounded))
+                                .foregroundColor(.white.opacity(0.8))
+                                .tracking(1.5)
+                        }
                     }
                 }
                 Spacer()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .onLongPressGesture(
             minimumDuration: holdDuration,
             pressing: { isPressing in
@@ -125,31 +146,28 @@ struct HomeView: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                 withAnimation { safeTapped = false }
             }
-            sessionManager.activateSafeMode()
+            safeModeManager.enable()
         } label: {
-            VStack(spacing: 5) {
+            VStack(spacing: 6) {
                 Image(systemName: "shield.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundColor(.white)
+                    .font(.system(size: 22))
+                    .foregroundColor(.blue)
                 Text("Safe Mode")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .foregroundColor(.white)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(
-                        LinearGradient(
-                            colors: safeTapped
-                                ? [Color(red: 0.3, green: 0.6, blue: 1.0), Color(red: 0.15, green: 0.35, blue: 0.85)]
-                                : [Color(red: 0.12, green: 0.32, blue: 0.72), Color(red: 0.06, green: 0.16, blue: 0.46)],
-                            startPoint: .top, endPoint: .bottom
-                        )
-                    )
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color(white: 0.15))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(safeTapped ? Color.white.opacity(0.15) : Color.clear)
             )
         }
         .buttonStyle(.plain)
-        .scaleEffect(safeTapped ? 0.93 : 1.0)
+        .scaleEffect(safeTapped ? 0.95 : 1.0)
         .animation(.spring(response: 0.12), value: safeTapped)
     }
 
@@ -164,31 +182,55 @@ struct HomeView: View {
             }
             sessionManager.triggerUrgentHelp()
         } label: {
-            VStack(spacing: 5) {
+            VStack(spacing: 6) {
                 Image(systemName: "hand.raised.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundColor(.white)
+                    .font(.system(size: 22))
+                    .foregroundColor(.orange)
                 Text("Help")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .foregroundColor(.white)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(
-                        LinearGradient(
-                            colors: helpTapped
-                                ? [Color(red: 1.0, green: 0.62, blue: 0.12), Color(red: 0.85, green: 0.38, blue: 0)]
-                                : [Color(red: 0.82, green: 0.42, blue: 0.0), Color(red: 0.5, green: 0.2, blue: 0.0)],
-                            startPoint: .top, endPoint: .bottom
-                        )
-                    )
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color(white: 0.15))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(helpTapped ? Color.white.opacity(0.15) : Color.clear)
             )
         }
         .buttonStyle(.plain)
-        .scaleEffect(helpTapped ? 0.93 : 1.0)
+        .scaleEffect(helpTapped ? 0.95 : 1.0)
         .animation(.spring(response: 0.12), value: helpTapped)
     }
+
+    // MARK: - Call 911 Button
+
+    /// Thin bar that dials 911 directly on the paired iPhone via tel: URL.
+    /// Distinct from SOS (which sends to the Mantle backend) to avoid confusion.
+    // private var callNineOneOneButton: some View {
+    //     Button {
+    //         WKInterfaceDevice.current().play(.notification)
+    //         if let url = URL(string: "tel:911") {
+    //             WKExtension.shared().openSystemURL(url)
+    //         }
+    //     } label: {
+    //         HStack(spacing: 4) {
+    //             Image(systemName: "phone.fill")
+    //                 .font(.system(size: 9, weight: .semibold))
+    //             Text("Call 911")
+    //                 .font(.system(size: 10, weight: .semibold))
+    //                 .tracking(0.3)
+    //         }
+    //         .foregroundColor(.white.opacity(0.75))
+    //         .frame(maxWidth: .infinity)
+    //         .padding(.vertical, 4)
+    //         .background(Color.white.opacity(0.08))
+    //         .cornerRadius(8)
+    //     }
+    //     .buttonStyle(.plain)
+    // }
 
     // MARK: - Actions
 
@@ -199,10 +241,16 @@ struct HomeView: View {
         WKInterfaceDevice.current().play(.failure)
         sessionManager.triggerSOS()
 
+        // If phone isn't immediately reachable, show a queued delivery notice
+        if !sessionManager.isReachable {
+            withAnimation { showQueuedBanner = true }
+        }
+
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
             withAnimation(.spring()) {
                 triggered = false
                 holdProgress = 0
+                showQueuedBanner = false
             }
         }
     }

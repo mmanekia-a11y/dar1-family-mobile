@@ -100,6 +100,23 @@ export async function saveCheckInEnabled(enabled: boolean): Promise<void> {
     } catch {}
 }
 
+// ── Demo mode toggle ───────────────────────────────────
+
+const DEMO_MODE_KEY = '@mantle_demo_mode';
+
+export async function getDemoMode(): Promise<boolean> {
+    try {
+        const val = await AsyncStorage.getItem(DEMO_MODE_KEY);
+        return val === null ? false : val === 'true';
+    } catch { return false; }
+}
+
+export async function saveDemoMode(enabled: boolean): Promise<void> {
+    try {
+        await AsyncStorage.setItem(DEMO_MODE_KEY, String(enabled));
+    } catch {}
+}
+
 // ── Onboarding ──────────────────────────────────────────
 
 const ONBOARDING_KEY = '@mantle_onboarding_complete';

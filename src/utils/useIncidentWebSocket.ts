@@ -9,6 +9,7 @@
  */
 
 import { useEffect, useRef, useState, useCallback } from 'react';
+import { AppState } from 'react-native';
 import { getAccessToken } from './apiClient';
 import { getCurrentTimestamp } from './storage';
 import { classifyIncident } from './sosApi';
@@ -35,6 +36,7 @@ function mapRawMessage(rawMsg: any): TimelineEntry {
     const senderName: string = rawMsg.sender_name || rawMsg.meta?.sender_name || '';
 
     const isAi = sType === 'edge_ai' || sType === 'ai' || mType === 'ai_action' || mType === 'ai_advice';
+    const isTranscript = mType === 'audio_transcript';
 
     let senderDisplay: string;
     if (isAi) senderDisplay = 'MANTLE AI';
@@ -44,9 +46,14 @@ function mapRawMessage(rawMsg: any): TimelineEntry {
     else if (sType === 'system') senderDisplay = 'SYSTEM';
     else senderDisplay = senderName || sType.toUpperCase() || 'SYSTEM';
 
+    let entryType: TimelineEntry['type'];
+    if (isTranscript) entryType = 'AUDIO_TRANSCRIPT';
+    else if (isAi) entryType = mType === 'ai_action' ? 'AI_ACTION' : 'AI_ADVICE';
+    else entryType = 'HUMAN_MESSAGE';
+
     return {
         id: rawMsg.id || `ws-${Date.now()}`,
-        type: isAi ? (mType === 'ai_action' ? 'AI_ACTION' : 'AI_ADVICE') : 'HUMAN_MESSAGE',
+        type: entryType,
         sender: senderDisplay,
         timestamp: rawMsg.created_at
             ? new Date(rawMsg.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -54,6 +61,14 @@ function mapRawMessage(rawMsg: any): TimelineEntry {
         content: rawMsg.content,
         badge: isAi && mType === 'ai_action' ? 'ACTION' : (isAi ? 'ADVICE' : undefined),
     };
+}
+
+export interface TranscriptChunkEvent {
+    sessionId: string;
+    chunkIndex: number;
+    text: string;
+    offsetMs?: number;
+    chunkCount: number;
 }
 
 export interface WSHookOptions {
@@ -66,6 +81,12 @@ export interface WSHookOptions {
     onIncidentUpdated?: (data: any) => void;
     /** Latest GPS position — sent to server on each heartbeat */
     latestLocation?: React.MutableRefObject<{ lat: number; lng: number; accuracy: number | undefined } | null>;
+    /** Called when a worker opens a live transcript session (dashboard: open live panel) */
+    onTranscriptSessionStarted?: (data: { sessionId: string; senderId: string; senderName: string; startedAt: string }) => void;
+    /** Called on each transcript chunk — replace existing entry if same chunkIndex (interim→final correction) */
+    onTranscriptChunk?: (event: TranscriptChunkEvent) => void;
+    /** Called when the session is finalized (dashboard: close live panel) */
+    onTranscriptSessionFinalized?: (data: { sessionId: string; messageId: string; chunkCount: number }) => void;
 }
 
 export interface WSHookResult {
@@ -82,6 +103,9 @@ export function useIncidentWebSocket({
     onResolved,
     onIncidentUpdated,
     latestLocation,
+    onTranscriptSessionStarted,
+    onTranscriptChunk,
+    onTranscriptSessionFinalized,
 }: WSHookOptions): WSHookResult {
     const [connected, setConnected] = useState(false);
     const [responseStep, setResponseStep] = useState(1); // start at 'Monitoring'
@@ -97,9 +121,15 @@ export function useIncidentWebSocket({
     const onMessageRef = useRef(onMessage);
     const onResolvedRef = useRef(onResolved);
     const onIncidentUpdatedRef = useRef(onIncidentUpdated);
+    const onTranscriptSessionStartedRef = useRef(onTranscriptSessionStarted);
+    const onTranscriptChunkRef = useRef(onTranscriptChunk);
+    const onTranscriptSessionFinalizedRef = useRef(onTranscriptSessionFinalized);
     onMessageRef.current = onMessage;
     onResolvedRef.current = onResolved;
     onIncidentUpdatedRef.current = onIncidentUpdated;
+    onTranscriptSessionStartedRef.current = onTranscriptSessionStarted;
+    onTranscriptChunkRef.current = onTranscriptChunk;
+    onTranscriptSessionFinalizedRef.current = onTranscriptSessionFinalized;
 
     const clearHeartbeat = () => {
         if (heartbeatRef.current) {
@@ -154,6 +184,11 @@ export function useIncidentWebSocket({
             if (data.seq != null) lastSeqRef.current = data.seq;
 
             switch (data.type) {
+                case 'server_ping':
+                    if (ws.readyState === WebSocket.OPEN) {
+                        ws.send(JSON.stringify({ type: 'heartbeat' }));
+                    }
+                    return;
                 case 'snapshot': {
                     // Initial dump — replay any messages we haven't seen
                     const messages: any[] = data.messages ?? [];
@@ -200,6 +235,30 @@ export function useIncidentWebSocket({
                 case 'incident_resolved':
                     onResolvedRef.current();
                     break;
+                case 'transcript.session_started':
+                    onTranscriptSessionStartedRef.current?.({
+                        sessionId: data.session_id,
+                        senderId: data.sender_id,
+                        senderName: data.sender_name,
+                        startedAt: data.started_at,
+                    });
+                    break;
+                case 'transcript.chunk':
+                    onTranscriptChunkRef.current?.({
+                        sessionId: data.session_id,
+                        chunkIndex: data.chunk_index,
+                        text: data.text,
+                        offsetMs: data.offset_ms,
+                        chunkCount: data.chunk_count,
+                    });
+                    break;
+                case 'transcript.session_finalized':
+                    onTranscriptSessionFinalizedRef.current?.({
+                        sessionId: data.session_id,
+                        messageId: data.message_id,
+                        chunkCount: data.chunk_count,
+                    });
+                    break;
                 case 'voice.call_updated': {
                     // When the Twilio call ends, the backend has the recording and will
                     // transcribe + classify via Whisper. We trigger Step 2 here so the
@@ -244,12 +303,19 @@ export function useIncidentWebSocket({
         mountedRef.current = true;
         connect();
 
+        const appStateSub = AppState.addEventListener('change', (state) => {
+            if (state === 'active' && wsRef.current?.readyState === WebSocket.OPEN) {
+                wsRef.current.send(JSON.stringify({ type: 'heartbeat' }));
+            }
+        });
+
         return () => {
             mountedRef.current = false;
             clearHeartbeat();
             if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
             wsRef.current?.close(1000, 'unmount');
             wsRef.current = null;
+            appStateSub.remove();
         };
     }, [incidentId]);
 

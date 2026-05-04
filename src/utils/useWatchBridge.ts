@@ -7,6 +7,7 @@
  *   onUrgentHelp       — watch user pressed Urgent Help button
  *   onSafeModeChanged  — watch user toggled Safe Mode ({ active: boolean })
  *   onWatchCheckIn     — watch user pressed "I'm OK" during lone worker check-in
+ *   onCancelSOS        — watch user declared a false alarm (cancels active/pending SOS)
  *
  * Outgoing (call these to push state to the watch):
  *   sendIncidentUpdate(payload) — push live incident info to watch screen
@@ -17,6 +18,7 @@
  *     onUrgentHelp: () => triggerUrgentHelp(),
  *     onSafeModeChanged: ({ active }) => setSafeMode(active),
  *     onWatchCheckIn: () => confirmCheckIn(),
+ *     onCancelSOS: () => cancelActiveIncident(),
  *   });
  */
 
@@ -29,12 +31,14 @@ export interface IncidentUpdate {
     responderETA?: string;
     incidentType?: string;
     safeModeActive?: boolean;
+    safeScore?: number;
 }
 
 export interface WatchBridgeCallbacks {
     onUrgentHelp?: () => void;
     onSafeModeChanged?: (payload: { active: boolean }) => void;
     onWatchCheckIn?: () => void;
+    onCancelSOS?: () => void;
 }
 
 const { WatchBridgeModule } = NativeModules;
@@ -48,7 +52,7 @@ if (isAvailable) {
 }
 
 export function useWatchBridge(callbacks: WatchBridgeCallbacks = {}) {
-    const { onUrgentHelp, onSafeModeChanged, onWatchCheckIn } = callbacks;
+    const { onUrgentHelp, onSafeModeChanged, onWatchCheckIn, onCancelSOS } = callbacks;
 
     useEffect(() => {
         if (!isAvailable || !emitter) return;
@@ -63,12 +67,15 @@ export function useWatchBridge(callbacks: WatchBridgeCallbacks = {}) {
             emitter.addListener('onWatchCheckIn', () => {
                 onWatchCheckIn?.();
             }),
+            emitter.addListener('onCancelSOS', () => {
+                onCancelSOS?.();
+            }),
         ];
 
         return () => {
             subs.forEach(sub => sub.remove());
         };
-    }, [onUrgentHelp, onSafeModeChanged, onWatchCheckIn]);
+    }, [onUrgentHelp, onSafeModeChanged, onWatchCheckIn, onCancelSOS]);
 
     const sendIncidentUpdate = useCallback((payload: IncidentUpdate) => {
         if (!isAvailable) return;

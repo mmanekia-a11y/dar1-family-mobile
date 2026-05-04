@@ -13,6 +13,7 @@ import WatchKit
 struct ActiveIncidentView: View {
 
     @EnvironmentObject var sessionManager: WatchSessionManager
+    @State private var cancelConfirming = false
 
     var hasActiveIncident: Bool {
         sessionManager.incidentStatus == "active"
@@ -98,6 +99,43 @@ struct ActiveIncidentView: View {
                     .cornerRadius(10)
             }
             .buttonStyle(.plain)
+
+            // False alarm / cancel — two-tap confirmation to prevent accidental cancel
+            if cancelConfirming {
+                Button {
+                    WKInterfaceDevice.current().play(.click)
+                    sessionManager.cancelSOS()
+                    cancelConfirming = false
+                } label: {
+                    Label("Confirm Cancel", systemImage: "xmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(Color.orange)
+                        .cornerRadius(10)
+                }
+                .buttonStyle(.plain)
+                .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            } else {
+                Button {
+                    WKInterfaceDevice.current().play(.click)
+                    withAnimation { cancelConfirming = true }
+                    // Auto-reset confirmation after 4 seconds
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                        withAnimation { cancelConfirming = false }
+                    }
+                } label: {
+                    Label("False Alarm", systemImage: "xmark.circle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.gray)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.07))
+                        .cornerRadius(10)
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 

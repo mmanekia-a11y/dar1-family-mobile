@@ -34,6 +34,7 @@ class WatchBridgeModule: RCTEventEmitter {
             "onUrgentHelp",
             "onSafeModeChanged",
             "onWatchCheckIn",
+            "onCancelSOS",
         ]
     }
 
@@ -84,6 +85,12 @@ class WatchBridgeModule: RCTEventEmitter {
             name: .loneWorkerCheckIn,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleCancelSOS),
+            name: .cancelSOS,
+            object: nil
+        )
     }
 
     @objc private func handleUrgentHelp() {
@@ -97,5 +104,9 @@ class WatchBridgeModule: RCTEventEmitter {
 
     @objc private func handleCheckIn() {
         sendEvent(withName: "onWatchCheckIn", body: [:])
+    }
+
+    @objc private func handleCancelSOS() {
+        sendEvent(withName: "onCancelSOS", body: [:])
     }
 }

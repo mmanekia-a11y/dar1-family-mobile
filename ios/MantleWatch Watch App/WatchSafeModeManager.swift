@@ -17,6 +17,16 @@
  * The mic activates on wrist-raise and suspends when the screen turns off.
  * The phone's BackgroundListener continues full-time voice detection on the
  * iPhone side — the watch supplements, not replaces, that coverage.
+ *
+ * Battery safety:
+ *   Safe mode auto-disables when battery drops below 15% to prevent the watch
+ *   from going dead during an emergency. A low-battery warning is surfaced
+ *   in the UI before the auto-disable threshold is reached (< 25%).
+ *
+ * Threshold configuration:
+ *   fallAccelThreshold and audioAmplitudeThreshold can be pushed from the
+ *   iPhone app (via WatchSessionManager.applyUpdate) to allow server-side
+ *   or user-preference-driven tuning without an app update.
  */
 
 import Foundation
@@ -36,6 +46,21 @@ final class WatchSafeModeManager: NSObject, ObservableObject {
     @Published var micListening: Bool = false
     @Published var lastAlertReason: String = ""
 
+    /// True when the user has explicitly denied microphone access.
+    /// SafeModeView surfaces this as a warning row.
+    @Published var micPermissionDenied: Bool = false
+
+    /// True when the extended runtime session was rejected due to a missing
+    /// entitlement or provisioning profile (error code 8). Motion detection
+    /// still runs, but the app will not stay alive when the screen is off.
+    @Published var backgroundModeUnavailable: Bool = false
+
+    /// Current watch battery level (0.0–1.0, or -1.0 if unknown).
+    @Published var batteryLevel: Float = -1.0
+
+    /// True when battery is below 25% — show a caution in the UI.
+    @Published var lowBatteryWarning: Bool = false
+
     // MARK: - Private
 
     private var extendedSession: WKExtendedRuntimeSession?
@@ -43,21 +68,30 @@ final class WatchSafeModeManager: NSObject, ObservableObject {
     private var audioEngine: AVAudioEngine?
     private var motionQueue = OperationQueue()
 
-    // Thresholds
-    private let fallAccelThreshold: Double = 2.5  // g-force for fall/impact detection
-    private let audioAmplitudeThreshold: Float = 0.30  // shout ≈ 0.3–0.5; was 0.85 (too high)
+    // Thresholds — settable externally (by WatchSessionManager when the phone
+    // pushes updates) so they can be tuned without an app release.
+    var fallAccelThreshold: Double = 2.5          // g-force
+    var audioAmplitudeThreshold: Float = 0.30    // 0–1 peak amplitude
 
     // Cooldown — prevents alert spam across consecutive audio buffers
     private let alertCooldownSeconds: TimeInterval = 5.0
     private var lastAlertAt: Date = .distantPast
 
-    private override init() { super.init() }
+    // Battery thresholds
+    private let lowBatteryWarnLevel: Float = 0.25
+    private let autoDisableBatteryLevel: Float = 0.15
+
+    private override init() {
+        super.init()
+        setupBatteryMonitoring()
+    }
 
     // MARK: - Safe Mode On/Off
 
     func enable() {
         guard !isActive else { return }
         isActive = true
+        backgroundModeUnavailable = false   // reset on each enable
 
         startExtendedSession()
         startMotionDetection()
@@ -92,11 +126,46 @@ final class WatchSafeModeManager: NSObject, ObservableObject {
         stopMic()
     }
 
+    // MARK: - Battery Monitoring
+
+    // watchOS has no battery-change notifications (unlike UIDevice on iOS).
+    // Poll every 60 seconds — accurate enough for safety warnings without
+    // meaningfully impacting power consumption.
+    private var batteryTimer: Timer?
+
+    private func setupBatteryMonitoring() {
+        WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
+        updateBatteryState()
+
+        batteryTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateBatteryState()
+            }
+        }
+    }
+
+    private func updateBatteryState() {
+        let level = WKInterfaceDevice.current().batteryLevel
+        batteryLevel = level
+
+        guard level >= 0 else {
+            lowBatteryWarning = false
+            return
+        }
+
+        lowBatteryWarning = level < lowBatteryWarnLevel
+
+        if isActive && level < autoDisableBatteryLevel {
+            print("[WatchSafeModeManager] Battery critically low (\(Int(level * 100))%) — auto-disabling safe mode")
+            disable()
+            // Haptic + subtle alert so the user knows why it turned off
+            WKInterfaceDevice.current().play(.failure)
+        }
+    }
+
     // MARK: - Extended Runtime Session
 
     private func startExtendedSession() {
-        // Assign to the retained property BEFORE calling start() —
-        // otherwise the session can be deallocated before the async start completes.
         let session = WKExtendedRuntimeSession()
         extendedSession = session
         session.delegate = self
@@ -116,7 +185,7 @@ final class WatchSafeModeManager: NSObject, ObservableObject {
         motionManager.accelerometerUpdateInterval = 0.1  // 10 Hz
 
         motionManager.startAccelerometerUpdates(to: motionQueue) { [weak self] data, error in
-            guard let data = data else { return }
+            guard let data = data, let self = self else { return }
 
             let magnitude = sqrt(
                 data.acceleration.x * data.acceleration.x +
@@ -124,7 +193,7 @@ final class WatchSafeModeManager: NSObject, ObservableObject {
                 data.acceleration.z * data.acceleration.z
             )
 
-            if magnitude > (self?.fallAccelThreshold ?? 2.5) {
+            if magnitude > self.fallAccelThreshold {
                 Task { @MainActor [weak self] in
                     self?.triggerAlert(reason: "Fall or impact detected")
                 }
@@ -141,15 +210,16 @@ final class WatchSafeModeManager: NSObject, ObservableObject {
     private func startMicIfNeeded() {
         guard !micListening else { return }
 
-        // Request permission first — watchOS silently fails without this
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             guard let self = self else { return }
-            guard granted else {
-                print("[WatchSafeModeManager] Mic permission denied")
-                return
-            }
             Task { @MainActor in
-                self.startAudioEngine()
+                if granted {
+                    self.micPermissionDenied = false
+                    self.startAudioEngine()
+                } else {
+                    self.micPermissionDenied = true
+                    print("[WatchSafeModeManager] Mic permission denied — audio detection unavailable")
+                }
             }
         }
     }
@@ -171,7 +241,6 @@ final class WatchSafeModeManager: NSObject, ObservableObject {
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self = self else { return }
 
-            // Measure peak amplitude across all frames in this buffer
             guard let channelData = buffer.floatChannelData?[0] else { return }
             let frameCount = Int(buffer.frameLength)
             var peak: Float = 0
@@ -220,10 +289,7 @@ final class WatchSafeModeManager: NSObject, ObservableObject {
         print("[WatchSafeModeManager] ALERT: \(reason)")
         lastAlertReason = reason
 
-        // Strong haptic to wake up the user / notify
         WKInterfaceDevice.current().play(.failure)
-
-        // Tell the phone
         WatchSessionManager.shared.triggerUrgentHelp()
     }
 }
@@ -243,12 +309,15 @@ extension WatchSafeModeManager: WKExtendedRuntimeSessionDelegate {
     ) {
         print("[WatchSafeModeManager] Extended session ended: \(reason.rawValue)")
 
-        // Code 8 = "client not approved" — a permanent authorization failure.
-        // Retrying immediately would just spam the log endlessly.
+        // Code 8 = "client not approved" — permanent authorization failure.
+        // Surface it in the UI and stop retrying.
         if let nsError = error as NSError?,
            nsError.domain == "com.apple.CarouselServices.SessionErrorDomain",
            nsError.code == 8 {
             print("[WatchSafeModeManager] Extended session rejected (missing entitlement or provisioning). Not retrying.")
+            Task { @MainActor [weak self] in
+                self?.backgroundModeUnavailable = true
+            }
             return
         }
 

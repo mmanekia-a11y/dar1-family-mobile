@@ -14,6 +14,7 @@
 
 import Foundation
 import AVFoundation
+import React
 
 @objc(AudioSessionModule)
 class AudioSessionModule: NSObject {

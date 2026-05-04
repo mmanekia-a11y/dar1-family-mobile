@@ -21,10 +21,11 @@ import WatchConnectivity
 
 // Notification names that the React Native bridge modules listen for
 extension Notification.Name {
-    static let triggerSOS       = Notification.Name("TriggerSOSEvent")
-    static let urgentHelp       = Notification.Name("UrgentHelpEvent")
-    static let safeModeChanged  = Notification.Name("SafeModeEvent")
+    static let triggerSOS        = Notification.Name("TriggerSOSEvent")
+    static let urgentHelp        = Notification.Name("UrgentHelpEvent")
+    static let safeModeChanged   = Notification.Name("SafeModeEvent")
     static let loneWorkerCheckIn = Notification.Name("LoneWorkerCheckInEvent")
+    static let cancelSOS         = Notification.Name("CancelSOSEvent")
 }
 
 @objc public class PhoneSessionManager: NSObject {
@@ -128,6 +129,9 @@ extension PhoneSessionManager: WCSessionDelegate {
 
         case "checkIn":
             NotificationCenter.default.post(name: .loneWorkerCheckIn, object: nil)
+
+        case "cancelSOS":
+            NotificationCenter.default.post(name: .cancelSOS, object: nil)
 
         default:
             print("[PhoneSessionManager] Unknown watch command: \(action)")
