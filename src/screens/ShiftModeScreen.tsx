@@ -11,6 +11,9 @@ import {
     ScrollView,
     ActivityIndicator,
     PanResponder,
+    AppState,
+    AppStateStatus,
+    DeviceEventEmitter,
 } from 'react-native';
 import Icon from 'react-native-vector-icons/MaterialIcons';
 import { useIsFocused, CommonActions } from '@react-navigation/native';
@@ -26,11 +29,19 @@ import {
 import { createIncident, addAIMessage } from '../utils/incidentApi';
 import { getBackgroundListener } from '../utils/BackgroundListener';
 import { getCheckInEnabled } from '../utils/storage';
+import { showCheckInTimer, cancelCheckInTimer, requestNotificationPermission } from '../utils/lockScreenNotification';
+import { startCheckInLiveActivity, updateCheckInLiveActivity, endCheckInLiveActivity, consumePendingWidgetCheckIn } from '../utils/liveActivity';
 import { audioRecorder } from '../utils/audioRecorder';
 import { call911 } from '../utils/emergencyCall';
+import { logShiftCheckin, logShiftEmergencyActivated } from '../utils/analytics';
 import Geolocation from '@react-native-community/geolocation';
+import NetInfo from '@react-native-community/netinfo';
+import DeviceInfo from 'react-native-device-info';
+import { getFallDetector } from '../utils/FallDetection';
 import HoldButton from '../components/HoldButton';
+import FeedbackButton from '../components/FeedbackButton';
 import { useTheme } from '../contexts/ThemeContext';
+import { useWatchBridge } from '../utils/useWatchBridge';
 
 const { width: SCREEN_WIDTH } = require('react-native').Dimensions.get('window') as { width: number; height: number };
 // 20px horizontal padding on each side, 8px gap between the two sliders
@@ -69,8 +80,14 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
     const { colors } = useTheme();
     const styles = useMemo(() => makeStyles(colors), [colors]);
 
+    const { sendIncidentUpdate } = useWatchBridge();
+
     const [countdown, setCountdown] = useState(checkInInterval);
+    const countdownRef = useRef(checkInInterval);
+    useEffect(() => { countdownRef.current = countdown; }, [countdown]);
     const [status, setStatus] = useState<'OK' | 'CHECK_IN_DUE' | 'ALERT'>('OK');
+    const statusRef = useRef<'OK' | 'CHECK_IN_DUE' | 'ALERT'>('OK');
+    useEffect(() => { statusRef.current = status; }, [status]);
     const [lastCheckIn, setLastCheckIn] = useState(new Date());
     const [shiftLog, setShiftLog] = useState<LogEntry[]>([
         {
@@ -93,6 +110,49 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
     useEffect(() => {
         return () => { mountedRef.current = false; };
     }, []);
+
+    // Request notification permission for lock screen timer
+    useEffect(() => {
+        requestNotificationPermission().catch(() => {});
+    }, []);
+
+    // ── Live Activity (iOS) — shows safe score in Dynamic Island / lock screen. ──
+    const checkInEnabledRef = useRef(checkInEnabled);
+    useEffect(() => { checkInEnabledRef.current = checkInEnabled; }, [checkInEnabled]);
+
+    useEffect(() => {
+        // Check-in countdown disabled — live activity shows safe score only.
+        startCheckInLiveActivity(0, 'OK', dangerScoreRef.current, false);
+        console.log('[ShiftMode] Live Activity started (score mode)');
+        return () => {
+            endCheckInLiveActivity();
+        };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []); // start once on mount, end on unmount
+
+    // ── Android: persistent notification when backgrounded ────────────────
+    const appStateRef = useRef<AppStateStatus>(AppState.currentState);
+    useEffect(() => {
+        const subscription = AppState.addEventListener('change', (nextState: AppStateStatus) => {
+            const prevState = appStateRef.current;
+            appStateRef.current = nextState;
+
+            if (prevState === 'active' && nextState !== 'active' && isFocused && checkInEnabledRef.current) {
+                const dueAt = Date.now() + countdownRef.current * 1000;
+                showCheckInTimer(dueAt).catch(() => {});
+            } else if (nextState === 'active') {
+                cancelCheckInTimer().catch(() => {});
+                // Sync a check-in that was triggered from the lock screen widget button
+                consumePendingWidgetCheckIn().then(hasPending => {
+                    if (hasPending) handleCheckIn();
+                }).catch(() => {});
+            }
+        });
+        return () => {
+            subscription.remove();
+            cancelCheckInTimer().catch(() => {});
+        };
+    }, [isFocused]);
 
     useEffect(() => {
         getCheckInEnabled().then(setCheckInEnabled);
@@ -147,6 +207,8 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
     ).current;
 
     const applyScoreDelta = useCallback((delta: number, label: string) => {
+        // Freeze the score once an incident is active — don't let it keep dropping.
+        if (statusRef.current === 'ALERT') return;
         setDangerScore(current => {
             const next = Math.min(100, Math.max(1, Math.round(current + delta)));
             dangerScoreRef.current = next;
@@ -163,48 +225,6 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
             dangerTrendAnim.setValue(dir);
             Animated.timing(dangerTrendAnim, { toValue: 0, duration: 2000, useNativeDriver: false }).start();
 
-            // Trigger incident if score drops below 25 for the first time
-            if (next < 25 && !scoreIncidentFiredRef.current) {
-                scoreIncidentFiredRef.current = true;
-                const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-                setShiftLog(log => [
-                    ...log,
-                    { time: now, label: 'Safe score critical — incident auto-triggered', type: 'alert' },
-                ]);
-                Vibration.vibrate([0, 500, 200, 500, 200, 500]);
-                setStatus('ALERT');
-                getActiveSessionId().then(async sid => {
-                    let escalated = false;
-                    if (sid) {
-                        // First report the critical score, then escalate the session
-                        await postTelemetry(sid, 'custom', { event: 'safe_score_critical' }, next).catch(() => {});
-                        const res = await escalateSession(sid, {
-                            reason: 'score_threshold',
-                            transcript: latestTranscriptRef.current || undefined,
-                        });
-                        if (res?.incident_id) {
-                            escalated = true;
-                            const id = res.incident_id;
-                            const num = res.incident_number || id;
-                            const contextMsg = `Shield AI automatically triggered this incident. Worker's safety score dropped to ${next}/100 (critical threshold: 25).${latestTranscriptRef.current ? ` Last voice context: "${latestTranscriptRef.current}"` : ''}`;
-                            addAIMessage(id, contextMsg, 'ai_action', { trigger_reason: 'ai_score', safe_score: next }).catch(() => {});
-                            if (mountedRef.current) navigateToChatRef.current(id, num, 'generic', 'immediate');
-                        }
-                        await endMonitoringSession(sid, 'panic');
-                        resolvedSidRef.current = null;
-                    }
-                    if (!escalated) {
-                        createIncident({ emergency_type: 'generic', trigger_source: 'ai_detected' })
-                            .then(({ id, incident_number }) => {
-                                const contextMsg = `Shield AI automatically triggered this incident. Worker's safety score dropped to ${next}/100 (critical threshold: 25).${latestTranscriptRef.current ? ` Last voice context: "${latestTranscriptRef.current}"` : ''}`;
-                                addAIMessage(id, contextMsg, 'ai_action', { trigger_reason: 'ai_score', safe_score: next }).catch(() => {});
-                                if (mountedRef.current) navigateToChatRef.current(id, incident_number, 'generic', 'immediate');
-                            })
-                            .catch(e => console.error('[ShiftMode] Failed to create score incident:', e));
-                    }
-                });
-            }
-
             // Report every score change to the backend in real time
             getActiveSessionId().then(sid => {
                 if (sid) postTelemetry(sid, 'custom', { event: 'safe_score_update', delta, label }, next);
@@ -214,6 +234,52 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
         });
         Vibration.vibrate(delta > 0 ? [0, 80, 60, 80] : 40);
     }, [dangerScoreAnim, dangerTrendAnim]);
+
+    // ── Score-based incident trigger ──────────────────────
+    // Runs after every dangerScore state update. The ref guard ensures we fire
+    // exactly once no matter how many rapid score drops push the value below 25.
+    useEffect(() => {
+        if (dangerScore >= 25 || scoreIncidentFiredRef.current) return;
+        scoreIncidentFiredRef.current = true;
+        const score = dangerScore;
+        const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        setShiftLog(log => [
+            ...log,
+            { time: now, label: 'Safe score critical — incident auto-triggered', type: 'alert' },
+        ]);
+        Vibration.vibrate([0, 500, 200, 500, 200, 500]);
+        setStatus('ALERT');
+        getActiveSessionId().then(async sid => {
+            let escalated = false;
+            if (sid) {
+                await postTelemetry(sid, 'custom', { event: 'safe_score_critical' }, score).catch(() => {});
+                const res = await escalateSession(sid, {
+                    reason: 'score_threshold',
+                    transcript: latestTranscriptRef.current || undefined,
+                });
+                if (res?.incident_id) {
+                    escalated = true;
+                    const id = res.incident_id;
+                    const num = res.incident_number || id;
+                    const contextMsg = `Shield AI automatically triggered this incident. Worker's safety score dropped to ${score}/100 (critical threshold: 25).${latestTranscriptRef.current ? ` Last voice context: "${latestTranscriptRef.current}"` : ''}`;
+                    addAIMessage(id, contextMsg, 'ai_action', { trigger_reason: 'ai_score', safe_score: score }).catch(() => {});
+                    if (mountedRef.current) navigateToChatRef.current(id, num, 'generic', 'immediate');
+                }
+                await endMonitoringSession(sid, 'panic');
+                resolvedSidRef.current = null;
+            }
+            if (!escalated) {
+                createIncident({ emergency_type: 'generic', trigger_source: 'ai_detected' })
+                    .then(({ id, incident_number }) => {
+                        const contextMsg = `Shield AI automatically triggered this incident. Worker's safety score dropped to ${score}/100 (critical threshold: 25).${latestTranscriptRef.current ? ` Last voice context: "${latestTranscriptRef.current}"` : ''}`;
+                        addAIMessage(id, contextMsg, 'ai_action', { trigger_reason: 'ai_score', safe_score: score }).catch(() => {});
+                        if (mountedRef.current) navigateToChatRef.current(id, incident_number, 'generic', 'immediate');
+                    })
+                    .catch(e => console.error('[ShiftMode] Failed to create score incident:', e));
+            }
+        });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [dangerScore]);
 
     const handleMissedCheckIn = useCallback(() => {
         const newMissed = missedCheckInCountRef.current + 1;
@@ -295,6 +361,12 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
 
     const CHECK_IN_WARNING = Math.floor(checkInInterval * 0.2);
 
+    // Keep the safe score in the live activity and watch current whenever it changes.
+    useEffect(() => {
+        updateCheckInLiveActivity(0, 'OK', dangerScore, false);
+        sendIncidentUpdate({ safeScore: dangerScore });
+    }, [dangerScore, sendIncidentUpdate]);
+
     // ── Background Listener ───────────────────────────────
     useEffect(() => {
         const listener = getBackgroundListener();
@@ -332,7 +404,7 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
                     return [...log, { time: now, label: 'AI: Voice transcript', type: 'voice', transcript: text }];
                 });
             },
-            // Score change from keyword detection
+            // Score change from keyword/AI analysis — post audio_analysis telemetry
             (event) => {
                 applyScoreDelta(event.delta, event.label);
                 const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -344,6 +416,16 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
                         type: event.direction === 'danger' ? 'alert' : 'checkin',
                     },
                 ]);
+                const sid = resolvedSidRef.current;
+                if (sid) {
+                    postTelemetry(sid, 'audio_analysis', {
+                        sentiment: Math.max(-1, Math.min(1, event.delta / 40)),
+                        tone: event.direction === 'danger' ? 'distressed' : 'calm',
+                        keywords: event.matchedPhrase ? [event.matchedPhrase] : [],
+                        speech_detected: true,
+                        duration_s: null,
+                    }, dangerScoreRef.current).catch(() => {});
+                }
             },
         ).catch(e => console.warn('[ShiftMode] BackgroundListener failed to start:', e));
         // Only stop if still listening — navigateToChat already stops it before
@@ -433,20 +515,80 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    // ── Location telemetry ────────────────────────────────
+    // ── Location + speed telemetry ────────────────────────
     useEffect(() => {
         const watchId = Geolocation.watchPosition(
             (position) => {
-                const { latitude, longitude, accuracy } = position.coords;
+                const { latitude, longitude, accuracy, speed } = position.coords;
                 const sid = resolvedSidRef.current;
-                if (sid) {
-                    postTelemetry(sid, 'location', { lat: latitude, lng: longitude, accuracy_m: accuracy }).catch(() => {});
+                if (!sid) return;
+                postTelemetry(sid, 'location', { lat: latitude, lng: longitude, accuracy_m: accuracy }).catch(() => {});
+                if (speed != null && speed >= 0) {
+                    postTelemetry(sid, 'speed', { kmh: Math.round(speed * 3.6 * 10) / 10 }).catch(() => {});
                 }
             },
             (error) => console.warn('[ShiftMode] Location watch error:', error.message),
             { enableHighAccuracy: true, distanceFilter: 20, interval: 15000, fastestInterval: 10000 },
         );
         return () => Geolocation.clearWatch(watchId);
+    }, []);
+
+    // ── Battery + connectivity telemetry (every 60 s) ─────
+    useEffect(() => {
+        const postDeviceTelemetry = async () => {
+            const sid = resolvedSidRef.current;
+            if (!sid) return;
+
+            const [batteryLevel, isCharging, netState] = await Promise.all([
+                DeviceInfo.getBatteryLevel(),
+                DeviceInfo.isBatteryCharging(),
+                NetInfo.fetch(),
+            ]);
+
+            if (batteryLevel >= 0) {
+                postTelemetry(sid, 'battery', {
+                    level_pct: Math.round(batteryLevel * 100),
+                    charging: isCharging,
+                    low_power_mode: batteryLevel < 0.2 && !isCharging,
+                }, dangerScoreRef.current).catch(() => {});
+            }
+
+            postTelemetry(sid, 'connectivity', {
+                effective_type: netState.type ?? null,
+                downlink_mbps: (netState.details as any)?.linkSpeed ?? null,
+                rtt_ms: null,
+                wifi_rssi: netState.type === 'wifi' ? ((netState.details as any)?.strength ?? null) : null,
+            }).catch(() => {});
+        };
+
+        postDeviceTelemetry();
+        const interval = setInterval(postDeviceTelemetry, 60_000);
+        return () => clearInterval(interval);
+    }, []);
+
+    // ── Fall detection telemetry ──────────────────────────
+    useEffect(() => {
+        const detector = getFallDetector();
+        detector.start(
+            async (_event) => {
+                const sid = resolvedSidRef.current;
+                const location = await new Promise<{ lat: number; lng: number; accuracy_m: number } | null>(resolve => {
+                    Geolocation.getCurrentPosition(
+                        pos => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy_m: pos.coords.accuracy }),
+                        () => resolve(null),
+                        { enableHighAccuracy: false, timeout: 3000 },
+                    );
+                });
+                if (sid) {
+                    postTelemetry(sid, 'fall_detected', {
+                        ...(location && { location }),
+                    }, dangerScoreRef.current).catch(() => {});
+                }
+                applyScoreDelta(-25, 'Fall detected');
+            },
+        );
+        return () => detector.stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     // ── Countdown timer ───────────────────────────────────
@@ -471,6 +613,7 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
 
     // ── Actions ───────────────────────────────────────────
     const handleCheckIn = useCallback(async () => {
+        logShiftCheckin({ session_id: currentSessionId ?? 'unknown' });
         missedCheckInCountRef.current = 0;
         setCountdown(checkInInterval);
         setStatus('OK');
@@ -489,7 +632,19 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
             // Report current score alongside check-in so backend always has fresh data
             postTelemetry(sid, 'custom', { event: 'check_in' }, dangerScoreRef.current).catch(() => { });
         }
-    }, [currentSessionId, checkInInterval]);
+
+        // Refresh the lock screen timer with the new due time if backgrounded
+        if (appStateRef.current !== 'active' && checkInEnabled) {
+            const dueAt = Date.now() + checkInInterval * 1000;
+            showCheckInTimer(dueAt).catch(() => {});
+        }
+    }, [currentSessionId, checkInInterval, checkInEnabled]);
+
+    // Handle check-in triggered from the lock screen widget button
+    useEffect(() => {
+        const sub = DeviceEventEmitter.addListener('widget:checkin', handleCheckIn);
+        return () => sub.remove();
+    }, [handleCheckIn]);
 
     const navigateToChat = useCallback(async (id: string, incidentNumber: string, category: any, source: 'slider' | 'immediate' = 'slider') => {
         // Stop the listener fully before navigating so Timeline's Voice.start()
@@ -527,6 +682,7 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
 
     const handleImmediatePanic = useCallback(() => {
         if (status === 'ALERT' || panicActive) return;
+        logShiftEmergencyActivated({ session_id: currentSessionId ?? 'unknown' });
         setStatus('ALERT');
         setIsNavigating(true);
         Vibration.vibrate([0, 500, 200, 500]);
@@ -646,15 +802,15 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
 
     // 100 = safest (green), 1 = most dangerous (red)
     const scoreColor =
-        dangerScore >= 80 ? '#10b981' :
-            dangerScore >= 60 ? '#eab308' :
-                dangerScore >= 30 ? '#f97316' :
+        dangerScore >= 76 ? '#10b981' :
+            dangerScore >= 51 ? '#eab308' :
+                dangerScore >= 26 ? '#f97316' :
                     '#ef4444';
 
     const scoreLabel =
-        dangerScore >= 80 ? 'CLEAR' :
-            dangerScore >= 60 ? 'MODERATE' :
-                dangerScore >= 30 ? 'ELEVATED' :
+        dangerScore >= 76 ? 'CLEAR' :
+            dangerScore >= 51 ? 'MODERATE' :
+                dangerScore >= 26 ? 'ELEVATED' :
                     'HIGH RISK';
 
     // trendUp now means score going UP = becoming safer
@@ -684,37 +840,6 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
         setPrevDangerScore(startScore);
         setLastScoreReason('Manual drag');
         Vibration.vibrate(score < startScore ? 40 : [0, 80, 60, 80]);
-        if (score < 25 && !scoreIncidentFiredRef.current) {
-            scoreIncidentFiredRef.current = true;
-            const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-            setShiftLog(log => [...log, { time: now, label: 'Safe score critical — incident auto-triggered', type: 'alert' }]);
-            Vibration.vibrate([0, 500, 200, 500, 200, 500]);
-            setStatus('ALERT');
-            getActiveSessionId().then(async sid => {
-                let escalated = false;
-                if (sid) {
-                    await postTelemetry(sid, 'custom', { event: 'safe_score_critical' }, score).catch(() => {});
-                    const res = await escalateSession(sid, { reason: 'score_threshold', transcript: latestTranscriptRef.current || undefined });
-                    if (res?.incident_id) {
-                        escalated = true;
-                        const contextMsg = `Shield AI automatically triggered this incident. Worker's safety score dropped to ${score}/100 (critical threshold: 25).${latestTranscriptRef.current ? ` Last voice context: "${latestTranscriptRef.current}"` : ''}`;
-                        addAIMessage(res.incident_id, contextMsg, 'ai_action', { trigger_reason: 'ai_score', safe_score: score }).catch(() => {});
-                        if (mountedRef.current) navigateToChatRef.current(res.incident_id, res.incident_number || res.incident_id, 'generic', 'immediate');
-                    }
-                    await endMonitoringSession(sid, 'panic');
-                    resolvedSidRef.current = null;
-                }
-                if (!escalated) {
-                    createIncident({ emergency_type: 'generic', trigger_source: 'ai_detected' })
-                        .then(({ id, incident_number }) => {
-                            const contextMsg = `Shield AI automatically triggered this incident. Worker's safety score dropped to ${score}/100 (critical threshold: 25).${latestTranscriptRef.current ? ` Last voice context: "${latestTranscriptRef.current}"` : ''}`;
-                            addAIMessage(id, contextMsg, 'ai_action', { trigger_reason: 'ai_score', safe_score: score }).catch(() => {});
-                            if (mountedRef.current) navigateToChatRef.current(id, incident_number, 'generic', 'immediate');
-                        })
-                        .catch(e => console.error('[ShiftMode] Failed to create score incident:', e));
-                }
-            });
-        }
         getActiveSessionId().then(sid => {
             if (sid) postTelemetry(sid, 'custom', { event: 'safe_score_update', label: 'drag' }, score);
         });
@@ -799,9 +924,12 @@ export default function ShiftModeScreen({ route, navigation }: Props) {
                         </Text>
                     ) : null}
                 </View>
-                <TouchableOpacity onPress={() => navigation.navigate('Settings')} style={styles.headerBtn}>
-                    <Icon name="settings" size={22} color={colors.textMuted} />
-                </TouchableOpacity>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                    <FeedbackButton screenName="ShiftMode" />
+                    {/* <TouchableOpacity onPress={() => navigation.navigate('Settings')} style={styles.headerBtn}>
+                        <Icon name="settings" size={22} color={colors.textMuted} />
+                    </TouchableOpacity> */}
+                </View>
             </View>
 
             <ScrollView

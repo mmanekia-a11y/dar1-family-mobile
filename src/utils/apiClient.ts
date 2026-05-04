@@ -154,6 +154,13 @@ export async function apiRequest<T>(
                 throw new ApiError('Session expired. Please login again.', 401);
             }
 
+            // Handle 403 — forbidden, force sign-out regardless of screen
+            if (response.status === 403) {
+                await clearTokens();
+                _onSessionExpired?.();
+                throw new ApiError('Access denied. Please sign in again.', 403);
+            }
+
             const rawError = data?.error ?? data?.detail;
             const errorMessage =
                 typeof rawError === 'string' ? rawError :

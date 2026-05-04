@@ -32,6 +32,41 @@ export async function registerDevice(pushToken: string | null): Promise<void> {
 }
 
 /**
+ * Sign up with an invite code, name, email, and password.
+ * The server validates the invite code and creates the account.
+ */
+export async function signUpResponder(
+    inviteCode: string,
+    name: string,
+    email: string,
+    password: string,
+): Promise<void> {
+    const response = await fetch(`${API_BASE_URL}/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ invite_code: inviteCode, name, email, password }),
+    });
+
+    const contentType = response.headers.get('content-type');
+    let data: any = {};
+
+    try {
+        if (contentType && contentType.includes('application/json')) {
+            data = await response.json();
+        } else {
+            const text = await response.text();
+            data = { detail: text || `Registration failed (${response.status})` };
+        }
+    } catch (e) {
+        data = { detail: `Registration failed (${response.status})` };
+    }
+
+    if (!response.ok) {
+        throw new Error(data.detail || data.message || `Registration failed (${response.status})`);
+    }
+}
+
+/**
  * Log in with email + password. Stores the JWT token and user profile.
  */
 export async function loginResponder(email: string, password: string): Promise<AuthState> {
@@ -69,15 +104,14 @@ export async function loginResponder(email: string, password: string): Promise<A
     // Store JWT so future apiRequest calls are authenticated
     await setTokens(access_token);
 
-    // Map backend role → mobile role enum
+    // Map backend roles array → mobile role enum
     // super_admin, org_admin, admin, commander, supervisor → FACILITY_WORKER
     // responder → RESPONDER
-    // worker → LONE_WORKER
-    const role = user?.role;
+    // worker → LONE_WORKER (default)
+    const roles: string[] = Array.isArray(user?.roles) ? user.roles : user?.role ? [user.role] : [];
     let mobileRole: AuthState['role'] = 'LONE_WORKER';
-    if (role === 'responder') mobileRole = 'RESPONDER';
-    else if (['super_admin', 'org_admin', 'admin', 'commander', 'supervisor'].includes(role)) mobileRole = 'FACILITY_WORKER';
-    else mobileRole = 'LONE_WORKER'; // worker (default)
+    if (roles.includes('responder')) mobileRole = 'RESPONDER';
+    else if (roles.some((r: string) => ['super_admin', 'org_admin', 'admin', 'commander', 'supervisor'].includes(r))) mobileRole = 'FACILITY_WORKER';
 
     const profile: any = {
         ...(user || {}),

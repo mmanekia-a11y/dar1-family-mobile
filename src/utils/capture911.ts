@@ -6,10 +6,11 @@
  *   2. Send device status via WS `telemetry` messages every `telemetry_interval_seconds`
  *
  * Audio is recorded server-side by Twilio — no client-side audio capture here.
- * battery/network telemetry require packages not yet installed; fields sent as null.
  */
 
 import Geolocation from '@react-native-community/geolocation';
+import NetInfo from '@react-native-community/netinfo';
+import DeviceInfo from 'react-native-device-info';
 import { getIsOnline } from './apiClient';
 import { logger } from './logger';
 import type { CaptureConfig } from './emergencyCall';
@@ -79,19 +80,21 @@ export async function run911CaptureLoop(
     }, location_interval_seconds * 1000);
 
     // ── Telemetry interval ───────────────────────────────────────────────────
-    // battery_level requires @react-native-community/device-info (not installed)
-    // network_type requires @react-native-community/netinfo (not installed)
     const telemetryTimer = setInterval(async () => {
         if (Date.now() >= endTime) return;
-        const pos = await getCurrentPosition();
+        const [pos, batteryLevel, netState] = await Promise.all([
+            getCurrentPosition(),
+            DeviceInfo.getBatteryLevel(),   // 0.0–1.0, or -1 if unavailable
+            NetInfo.fetch(),
+        ]);
         sendWS(ws, {
             type: 'telemetry',
             event_type: 'device_status',
             data: {
                 lat: pos?.lat ?? null,
                 lng: pos?.lng ?? null,
-                battery_level: null,
-                network_type: null,
+                battery_level: batteryLevel >= 0 ? Math.round(batteryLevel * 100) : null,
+                network_type: netState.type ?? null,
             },
         });
     }, telemetry_interval_seconds * 1000);

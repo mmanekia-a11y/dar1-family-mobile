@@ -9,14 +9,17 @@ import {
     StatusBar,
     Vibration,
 } from 'react-native';
+import MapView, { Marker, Circle, PROVIDER_GOOGLE } from 'react-native-maps';
 import Icon from 'react-native-vector-icons/MaterialIcons';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { RootStackParamList } from '../../App';
 import { StackActions } from '@react-navigation/native';
 import { workerCloseIncident } from '../utils/incidentApi';
+import { useWatchBridge } from '../utils/useWatchBridge';
 import { clearActiveIncidentScreen } from '../utils/storage';
 import { call911 } from '../utils/emergencyCall';
-import { Call } from '@twilio/voice-react-native-sdk';
+import { Call, AudioDevice } from '@twilio/voice-react-native-sdk';
+import { voice } from '../utils/twilioVoice';
 import { triggerSOS } from '../utils/sosApi';
 import {
     postTelemetry,
@@ -26,6 +29,23 @@ import {
 import Geolocation from '@react-native-community/geolocation';
 import Config from 'react-native-config';
 import { useTheme } from '../contexts/ThemeContext';
+import FeedbackButton from '../components/FeedbackButton';
+import HoldButton from '../components/HoldButton';
+
+// ── Dark map style ────────────────────────────────────────
+const DARK_MAP_STYLE = [
+    { elementType: 'geometry', stylers: [{ color: '#0d1117' }] },
+    { elementType: 'labels.icon', stylers: [{ visibility: 'off' }] },
+    { elementType: 'labels.text.fill', stylers: [{ color: '#4a5568' }] },
+    { elementType: 'labels.text.stroke', stylers: [{ color: '#0d1117' }] },
+    { featureType: 'administrative.locality', elementType: 'labels.text.fill', stylers: [{ color: '#9ca3af' }] },
+    { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#1e293b' }] },
+    { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#2d3748' }] },
+    { featureType: 'road', elementType: 'labels.text.fill', stylers: [{ color: '#475569' }] },
+    { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#070d18' }] },
+    { featureType: 'poi', elementType: 'geometry', stylers: [{ color: '#0d1117' }] },
+    { featureType: 'poi.park', elementType: 'geometry', stylers: [{ color: '#0a190f' }] },
+];
 
 type Props = NativeStackScreenProps<RootStackParamList, 'EmergencyActive'>;
 
@@ -98,14 +118,19 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
 
     const [callMethod, setCallMethod] = useState<CallMethod>(null);
     const [callSid, setCallSid] = useState<string | null>(null);
+    const [speakerEnabled, setSpeakerEnabled] = useState(false);
     const [commanderNotified, setCommanderNotified] = useState(false);
     const [locationShared, setLocationShared] = useState(false);
     const [incidentId, setIncidentId] = useState<string | null>(null);
     const [incidentNumber, setIncidentNumber] = useState<string | null>(null);
     const [locationLabel, setLocationLabel] = useState<string | null>(locationOverride ?? null);
+    const [userCoords, setUserCoords] = useState<{ latitude: number; longitude: number } | null>(null);
+    const [incidentCoords, setIncidentCoords] = useState<{ latitude: number; longitude: number } | null>(null);
+    const [endCallWidth, setEndCallWidth] = useState(0);
 
     const incidentIdRef = useRef<string | null>(null);
     const activeCallRef = useRef<Call | null>(null);
+    const mapRef = useRef<MapView | null>(null);
 
     // ── Animations ────────────────────────────────────────
     const pulseAnim = useRef(new Animated.Value(1)).current;
@@ -139,10 +164,11 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
 
     // ── Location ──────────────────────────────────────────
     useEffect(() => {
-        if (locationOverride) return; // already have the label from LoneWorker
         Geolocation.getCurrentPosition(
             async (pos) => {
                 const { latitude, longitude } = pos.coords;
+                setUserCoords({ latitude, longitude });
+                if (locationOverride) return; // already have the label from LoneWorker
                 try {
                     const res = await fetch(
                         `https://maps.googleapis.com/maps/api/geocode/json?latlng=${latitude},${longitude}&key=${Config.GOOGLE_MAPS_API_KEY}`
@@ -158,6 +184,16 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
             () => { },
             { enableHighAccuracy: true, timeout: 8000 },
         );
+
+        // Continue watching for live position updates
+        const watchId = Geolocation.watchPosition(
+            (pos) => {
+                setUserCoords({ latitude: pos.coords.latitude, longitude: pos.coords.longitude });
+            },
+            () => { },
+            { enableHighAccuracy: true, distanceFilter: 5 },
+        );
+        return () => Geolocation.clearWatch(watchId);
     }, []);
 
     // ── Emergency Initialization ──────────────────────────
@@ -214,6 +250,14 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
                             setIncidentId(id);
                             setIncidentNumber(num);
                             setCommanderNotified(true);
+                            // Capture current position as incident location
+                            Geolocation.getCurrentPosition(
+                                pos => {
+                                    if (mounted) setIncidentCoords({ latitude: pos.coords.latitude, longitude: pos.coords.longitude });
+                                },
+                                () => { },
+                                { timeout: 3000, enableHighAccuracy: false },
+                            );
                         }
                     } catch (e) {
                         console.warn('[EmergencyActive] postTelemetry failed:', e);
@@ -225,7 +269,13 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
                     let loc: { lat: number; lng: number } | undefined;
                     await new Promise<void>(resolve => {
                         Geolocation.getCurrentPosition(
-                            pos => { loc = { lat: pos.coords.latitude, lng: pos.coords.longitude }; resolve(); },
+                            pos => {
+                                loc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+                                if (mounted) {
+                                    setIncidentCoords({ latitude: pos.coords.latitude, longitude: pos.coords.longitude });
+                                }
+                                resolve();
+                            },
                             () => resolve(),
                             { timeout: 3000, enableHighAccuracy: false },
                         );
@@ -288,6 +338,25 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
         // If SDK call is active, the Disconnected event fires and navigates.
     }, [fromScreen, navigation]);
 
+    const handleToggleSpeaker = useCallback(async () => {
+        try {
+            const { audioDevices, selectedDevice } = await voice.getAudioDevices();
+            const isSpeaker = selectedDevice?.type === AudioDevice.Type.Speaker;
+            const target = isSpeaker
+                ? audioDevices.find(d => d.type === AudioDevice.Type.Earpiece)
+                : audioDevices.find(d => d.type === AudioDevice.Type.Speaker);
+            if (target) {
+                await target.select();
+                setSpeakerEnabled(!isSpeaker);
+            }
+        } catch (e) {
+            console.warn('[EmergencyActive] speaker toggle failed:', e);
+        }
+    }, []);
+
+    // Watch "False Alarm" button closes the incident the same way as the end-call button
+    useWatchBridge({ onCancelSOS: handleEndCall });
+
     // ── Render ────────────────────────────────────────────
     const callActive = callMethod !== null;
 
@@ -309,7 +378,7 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
                             </Text>
                         </View>
                     </View>
-                    <View style={{ width: 24 }} />
+                    <FeedbackButton screenName="EmergencyActive" />
                 </View>
 
                 {incidentNumber ? (
@@ -376,6 +445,102 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
                     {callActive ? 'Monitoring & Assistance Active' : 'Establishing Secure Link…'}
                 </Text>
 
+                {/* ── Location Map ── */}
+                {(userCoords || incidentCoords) && (
+                    <View style={styles.mapContainer}>
+                        <View style={styles.mapHeader}>
+                            <Icon name="map" size={13} color={colors.textSecondary} />
+                            <Text style={styles.mapTitle}>LOCATION OVERVIEW</Text>
+                        </View>
+                        <View style={styles.mapLegend}>
+                            <View style={styles.mapLegendItem}>
+                                <View style={[styles.mapLegendDot, { backgroundColor: '#ef4444' }]} />
+                                <Text style={styles.mapLegendText}>Incident</Text>
+                            </View>
+                            <View style={styles.mapLegendItem}>
+                                <View style={[styles.mapLegendDot, { backgroundColor: '#10b981' }]} />
+                                <Text style={styles.mapLegendText}>Current Location</Text>
+                            </View>
+                        </View>
+                        <MapView
+                            ref={mapRef}
+                            style={styles.mapView}
+                            provider={PROVIDER_GOOGLE}
+                            customMapStyle={colors.isDark ? DARK_MAP_STYLE : undefined}
+                            initialRegion={
+                                incidentCoords
+                                    ? { latitude: incidentCoords.latitude, longitude: incidentCoords.longitude, latitudeDelta: 0.012, longitudeDelta: 0.012 }
+                                    : userCoords
+                                    ? { latitude: userCoords.latitude, longitude: userCoords.longitude, latitudeDelta: 0.012, longitudeDelta: 0.012 }
+                                    : undefined
+                            }
+                            onMapReady={() => {
+                                const coords: { latitude: number; longitude: number }[] = [];
+                                if (incidentCoords) coords.push(incidentCoords);
+                                if (userCoords) coords.push(userCoords);
+                                if (coords.length > 1) {
+                                    mapRef.current?.fitToCoordinates(coords, {
+                                        edgePadding: { top: 50, right: 50, bottom: 50, left: 50 },
+                                        animated: false,
+                                    });
+                                }
+                            }}
+                            scrollEnabled={true}
+                            zoomEnabled={true}
+                            pitchEnabled={false}
+                            rotateEnabled={false}
+                            showsUserLocation={false}
+                            showsMyLocationButton={false}
+                            showsCompass={false}
+                        >
+                            {/* Incident location marker */}
+                            {incidentCoords && (
+                                <>
+                                    <Circle
+                                        center={incidentCoords}
+                                        radius={80}
+                                        fillColor="rgba(239,68,68,0.15)"
+                                        strokeColor="rgba(239,68,68,0.55)"
+                                        strokeWidth={2}
+                                    />
+                                    <Marker
+                                        coordinate={incidentCoords}
+                                        title="Incident Location"
+                                        description={locationLabel ?? 'Reported location'}
+                                        anchor={{ x: 0.5, y: 0.5 }}
+                                    >
+                                        <View style={styles.incidentMarker}>
+                                            <Icon name="crisis-alert" size={16} color="#fff" />
+                                        </View>
+                                    </Marker>
+                                </>
+                            )}
+
+                            {/* Current / live user location marker */}
+                            {userCoords && (
+                                <>
+                                    <Circle
+                                        center={userCoords}
+                                        radius={40}
+                                        fillColor="rgba(16,185,129,0.12)"
+                                        strokeColor="rgba(16,185,129,0.45)"
+                                        strokeWidth={1.5}
+                                    />
+                                    <Marker
+                                        coordinate={userCoords}
+                                        title="Your Location"
+                                        anchor={{ x: 0.5, y: 0.5 }}
+                                    >
+                                        <View style={styles.userMarker}>
+                                            <Icon name="my-location" size={14} color="#fff" />
+                                        </View>
+                                    </Marker>
+                                </>
+                            )}
+                        </MapView>
+                    </View>
+                )}
+
                 {callMethod === 'twilio' && (
                     <View style={styles.twilioBadge}>
                         <Icon name="record-voice-over" size={14} color="#f87171" style={{ marginRight: 8 }} />
@@ -421,7 +586,7 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
             </ScrollView>
 
             <View style={styles.footer}>
-                <TouchableOpacity
+                {/* <TouchableOpacity
                     style={[styles.chatBtn, !incidentId && styles.chatBtnPending]}
                     onPress={handleOpenChat}
                     disabled={!incidentId}
@@ -431,16 +596,41 @@ export default function EmergencyActiveScreen({ route, navigation }: Props) {
                     <Text style={styles.chatBtnText}>
                         {incidentId ? 'Open Incident Command' : 'Awaiting Incident Link…'}
                     </Text>
-                </TouchableOpacity>
+                </TouchableOpacity> */}
 
-                <TouchableOpacity
-                    style={styles.endCallBtn}
-                    onPress={handleEndCall}
-                    activeOpacity={0.7}
-                >
-                    <Icon name="call-end" size={20} color="#fff" />
-                    <Text style={styles.endCallBtnText}>Resolve & Close Call</Text>
-                </TouchableOpacity>
+                <View style={styles.callControlsRow}>
+                    {(
+                        <TouchableOpacity
+                            style={[styles.speakerBtn, speakerEnabled && styles.speakerBtnActive]}
+                            onPress={handleToggleSpeaker}
+                            activeOpacity={0.7}
+                        >
+                            <Icon
+                                name={speakerEnabled ? 'volume-up' : 'volume-off'}
+                                size={20}
+                                color={speakerEnabled ? '#fff' : colors.textMuted}
+                            />
+                            <Text style={[styles.speakerBtnText, speakerEnabled && styles.speakerBtnTextActive]}>
+                                Speaker
+                            </Text>
+                        </TouchableOpacity>
+                    )}
+                    <View
+                        style={{ flex: 1 }}
+                        onLayout={e => setEndCallWidth(e.nativeEvent.layout.width)}
+                    >
+                        {endCallWidth > 0 && (
+                            <HoldButton
+                                label="Resolve & Close Call"
+                                subLabel="Hold to end emergency"
+                                icon="call-end"
+                                color="#10b981"
+                                width={endCallWidth}
+                                onComplete={handleEndCall}
+                            />
+                        )}
+                    </View>
+                </View>
             </View>
         </View>
     );
@@ -718,6 +908,35 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             fontWeight: '800',
             fontSize: 17,
         },
+        callControlsRow: {
+            flexDirection: 'row',
+            gap: 12,
+            alignItems: 'center',
+        },
+        speakerBtn: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 6,
+            borderRadius: 16,
+            height: 56,
+            paddingHorizontal: 20,
+            backgroundColor: colors.bgCard,
+            borderWidth: 1,
+            borderColor: colors.borderStrong,
+        },
+        speakerBtnActive: {
+            backgroundColor: '#1d4ed8',
+            borderColor: '#3b82f6',
+        },
+        speakerBtnText: {
+            color: colors.textMuted,
+            fontWeight: '700',
+            fontSize: 14,
+        },
+        speakerBtnTextActive: {
+            color: '#fff',
+        },
         endCallBtn: {
             backgroundColor: '#065f46',
             borderRadius: 16,
@@ -727,10 +946,14 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             justifyContent: 'center',
             gap: 10,
         },
+        endCallBtnFlex: {
+            flex: 1,
+        },
         endCallBtnText: {
             color: '#fff',
             fontWeight: '700',
-            fontSize: 16,
+            fontSize: 15,
+            marginRight: 6,
         },
         cancelBtn: {
             height: 50,
@@ -744,6 +967,87 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             fontWeight: '700',
             textTransform: 'uppercase',
             letterSpacing: 1,
+        },
+
+        // ── Map ───────────────────────────────────────────────
+        mapContainer: {
+            width: '100%',
+            borderRadius: 20,
+            overflow: 'hidden',
+            borderWidth: 1,
+            borderColor: colors.border + '80',
+            marginBottom: 24,
+            backgroundColor: colors.bgCard,
+        },
+        mapHeader: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            paddingHorizontal: 16,
+            paddingTop: 14,
+            paddingBottom: 6,
+        },
+        mapTitle: {
+            fontSize: 10,
+            fontWeight: '800',
+            color: colors.textSecondary,
+            letterSpacing: 2,
+            textTransform: 'uppercase',
+        },
+        mapLegend: {
+            flexDirection: 'row',
+            gap: 16,
+            paddingHorizontal: 16,
+            paddingBottom: 10,
+        },
+        mapLegendItem: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+        },
+        mapLegendDot: {
+            width: 8,
+            height: 8,
+            borderRadius: 4,
+        },
+        mapLegendText: {
+            fontSize: 11,
+            fontWeight: '600',
+            color: colors.textMuted,
+        },
+        mapView: {
+            width: '100%',
+            height: 220,
+        },
+        incidentMarker: {
+            width: 36,
+            height: 36,
+            borderRadius: 18,
+            backgroundColor: '#ef4444',
+            alignItems: 'center',
+            justifyContent: 'center',
+            borderWidth: 2,
+            borderColor: '#fff',
+            shadowColor: '#ef4444',
+            shadowOpacity: 0.6,
+            shadowRadius: 6,
+            shadowOffset: { width: 0, height: 0 },
+            elevation: 6,
+        },
+        userMarker: {
+            width: 30,
+            height: 30,
+            borderRadius: 15,
+            backgroundColor: '#10b981',
+            alignItems: 'center',
+            justifyContent: 'center',
+            borderWidth: 2,
+            borderColor: '#fff',
+            shadowColor: '#10b981',
+            shadowOpacity: 0.6,
+            shadowRadius: 6,
+            shadowOffset: { width: 0, height: 0 },
+            elevation: 6,
         },
     });
 }

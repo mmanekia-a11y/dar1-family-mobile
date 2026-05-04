@@ -3,7 +3,7 @@ export type IncidentCategory = 'MEDICAL' | 'FIRE' | 'SECURITY' | null;
 
 export type AppState = 'IDLE' | 'RECORDING' | 'ANALYZING' | 'DISPATCHED' | 'MANUAL_INPUT' | 'TIMELINE' | 'MAP' | 'SOP' | 'SUMMARY';
 
-export type EntryType = 'AI_ACTION' | 'AI_ADVICE' | 'HUMAN_MESSAGE' | 'MEDIA' | 'AUDIO' | 'USER_UPDATE';
+export type EntryType = 'AI_ACTION' | 'AI_ADVICE' | 'HUMAN_MESSAGE' | 'MEDIA' | 'AUDIO' | 'AUDIO_TRANSCRIPT' | 'USER_UPDATE';
 
 export interface TimelineEntry {
   id: string;
@@ -128,12 +128,33 @@ export interface Incident {
   resolutionNotes?: string;
 }
 
+// ── Lone Worker Task Types ──────────────────────────────
+
+export interface WorkerTask {
+  id: string;
+  patientName: string;
+  patientAddress: string;
+  scheduledTime?: string; // ISO timestamp
+  taskType: 'home_visit' | 'assessment' | 'medication' | 'therapy' | 'other';
+  notes?: string;
+}
+
 // ── Medical ID Types ────────────────────────────────────
 
 export interface EmergencyContact {
   name: string;
   phone: string;
   relationship: string;
+}
+
+// ── Audio Transcript Types ──────────────────────────────
+
+export interface TranscriptSession {
+  incidentId: string;
+  sessionId: string;
+  startedAt: number;   // Date.now()
+  chunkIndex: number;     // next index to use
+  committedText: string;  // cursor into the recognizer's cumulative output — only the delta beyond this gets sent
 }
 
 export interface MedicalProfile {

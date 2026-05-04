@@ -15,7 +15,9 @@ import type { IncidentCategory, ResolutionType } from '../types';
 import { useAuth } from '../contexts/AuthContext';
 import { updateIncidentStatus } from '../utils/incidentApi';
 import { saveActiveIncidentScreen, clearActiveIncidentScreen } from '../utils/storage';
+import { logIncidentClosed } from '../utils/analytics';
 import { useTheme } from '../contexts/ThemeContext';
+import FeedbackButton from '../components/FeedbackButton';
 
 type RootStackParamList = {
     ResponderDashboard: undefined;
@@ -62,6 +64,7 @@ export default function IncidentCloseoutScreen({ route, navigation }: Props) {
 
         // Update incident status on the backend
         await updateIncidentStatus(incidentId, 'RESOLVED', resolution, notes);
+        logIncidentClosed({ incident_id: incidentId, category: category ?? 'unknown' });
 
         // Reset responder status back to available
         await updateStatus('AVAILABLE');
@@ -97,7 +100,7 @@ export default function IncidentCloseoutScreen({ route, navigation }: Props) {
                     <Text style={styles.headerTitle}>CLOSE INCIDENT</Text>
                     <Text style={styles.incidentId}>#{incidentId}</Text>
                 </View>
-                <View style={{ width: 24 }} />
+                <FeedbackButton screenName="IncidentCloseout" />
             </View>
 
             <ScrollView style={styles.content} showsVerticalScrollIndicator={false}>

@@ -13,6 +13,7 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { loadIncidentHistory } from '../utils/storage';
 import type { IncidentDetails, IncidentCategory } from '../types';
 import { useTheme } from '../contexts/ThemeContext';
+import FeedbackButton from '../components/FeedbackButton';
 
 type RootStackParamList = {
     Settings: undefined;
@@ -62,7 +63,7 @@ export default function IncidentHistoryScreen({ navigation }: Props) {
                     <Icon name="arrow-back-ios" size={24} color={colors.text} />
                 </TouchableOpacity>
                 <Text style={styles.headerTitle}>INCIDENT HISTORY</Text>
-                <View style={{ width: 24 }} />
+                <FeedbackButton screenName="IncidentHistory" />
             </View>
 
             {loading ? (

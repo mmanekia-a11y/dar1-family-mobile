@@ -378,7 +378,7 @@ export async function workerCloseIncident(incidentId: string, resolutionNote?: s
         console.log('[IncidentAPI] POST /incidents/' + incidentId + '/close');
         await apiRequest(`/incidents/${incidentId}/close`, {
             method: 'POST',
-            body: { resolution_note: resolutionNote || 'Closed by worker' },
+            body: {reason: resolutionNote || 'Closed by worker' },
         });
         logger.info('Incident closed by worker:', incidentId);
     } catch (e: any) {

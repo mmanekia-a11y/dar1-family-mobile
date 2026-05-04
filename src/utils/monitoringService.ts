@@ -127,12 +127,54 @@ export async function endMonitoringSession(
 
 type TelemetryEventType =
     | 'location'
-    | 'fall_detected'
-    | 'heart_rate'
+    | 'battery'
+    | 'connectivity'
     | 'speed'
+    | 'heart_rate'
+    | 'fall_detected'
+    | 'audio_analysis'
     | 'custom';
 
 export type SafeScoreBand = 'green' | 'amber' | 'red';
+
+export interface LocationEventData {
+    lat: number;
+    lng: number;
+    accuracy_m?: number;
+}
+
+export interface BatteryEventData {
+    level_pct: number;
+    charging: boolean;
+    low_power_mode: boolean;
+}
+
+export interface ConnectivityEventData {
+    effective_type: string | null;
+    downlink_mbps?: number | null;
+    rtt_ms?: number | null;
+    wifi_rssi?: number | null;
+}
+
+export interface SpeedEventData {
+    kmh: number;
+}
+
+export interface HeartRateEventData {
+    bpm: number;
+}
+
+export interface FallDetectedEventData {
+    location?: LocationEventData;
+}
+
+export interface AudioAnalysisEventData {
+    sentiment: number;           // -1.0 to 1.0 (negative = distressed)
+    tone: string;                // e.g. 'distressed', 'calm', 'neutral'
+    keywords: string[];
+    speech_detected: boolean;
+    duration_s?: number | null;
+}
 
 export interface TelemetryResponse {
     accepted: number;

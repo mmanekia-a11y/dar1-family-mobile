@@ -17,6 +17,7 @@ import { getCurrentTimestamp } from '../utils/storage';
 import { getSimulatedAIResponse } from '../utils/hardcodedAI';
 import { respondToDispatch, assignIncident, updateIncidentStatus } from '../utils/incidentApi';
 import { useTheme } from '../contexts/ThemeContext';
+import { logAlertAccepted, logAlertDeclined } from '../utils/analytics';
 
 type RootStackParamList = {
     ResponderDashboard: undefined;
@@ -97,6 +98,7 @@ export default function IncomingAlertScreen({ route, navigation }: Props) {
     }, [incident, navigation, updateStatus]);
 
     const doAccept = useCallback(async (etaSeconds?: number) => {
+        logAlertAccepted({ incident_id: incident.id });
         const userId = authState.responderProfile?.id;
         if (userId) {
             respondToDispatch(incident.id, userId, 'accepted', etaSeconds).catch(console.error);
@@ -140,6 +142,7 @@ export default function IncomingAlertScreen({ route, navigation }: Props) {
     }, [incident, navigation, updateStatus, authState]);
 
     const handleDecline = useCallback(() => {
+        logAlertDeclined({ incident_id: incident.id });
         Vibration.cancel();
         const userId = authState.responderProfile?.id;
         if (userId) {

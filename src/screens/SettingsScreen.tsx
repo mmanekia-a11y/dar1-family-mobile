@@ -19,7 +19,7 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
 import { getBackgroundListener } from '../utils/BackgroundListener';
-import { getCheckInEnabled, saveCheckInEnabled } from '../utils/storage';
+import { getCheckInEnabled, saveCheckInEnabled, getDemoMode, saveDemoMode } from '../utils/storage';
 import { api } from '../utils/apiClient';
 
 type RootStackParamList = {
@@ -159,11 +159,13 @@ export default function SettingsScreen({ navigation }: Props) {
     const [editingContact, setEditingContact] = useState(false);
     const [panicPhrases, setPanicPhrases] = useState<string[]>([]);
     const [newPhrase, setNewPhrase] = useState('');
+    const [demoMode, setDemoMode] = useState(false);
 
     useEffect(() => {
         const listener = getBackgroundListener();
         setPanicPhrases(listener.getPhrases());
         getCheckInEnabled().then(setCheckInEnabled);
+        getDemoMode().then(setDemoMode);
     }, []);
 
     const addPanicPhrase = useCallback(async () => {
@@ -314,20 +316,26 @@ export default function SettingsScreen({ navigation }: Props) {
                 </View>
 
                 {/* APPEARANCE */}
-                <Section title="APPEARANCE" />
+                <Text style={styles.sectionTitle}>APPEARANCE</Text>
                 <View style={styles.card}>
-                    <Row
-                        label="Dark Mode"
-                        border={false}
-                        right={
-                            <Switch
-                                value={mode === 'dark'}
-                                onValueChange={toggleTheme}
-                                trackColor={{ false: colors.borderStrong, true: `${colors.accent}80` }}
-                                thumbColor={mode === 'dark' ? colors.accent : colors.textMuted}
-                            />
-                        }
-                    />
+                    <View style={styles.row}>
+                        <Text style={styles.rowLabel}>Dark Mode</Text>
+                        <Switch
+                            value={mode === 'dark'}
+                            onValueChange={toggleTheme}
+                            trackColor={{ false: colors.borderStrong, true: `${colors.accent}80` }}
+                            thumbColor={mode === 'dark' ? colors.accent : colors.textMuted}
+                        />
+                    </View>
+                    <View style={[styles.row, styles.rowBorder]}>
+                        <Text style={styles.rowLabel}>Show Demo</Text>
+                        <Switch
+                            value={demoMode}
+                            onValueChange={v => { setDemoMode(v); saveDemoMode(v); }}
+                            trackColor={{ false: colors.borderStrong, true: `${colors.accent}80` }}
+                            thumbColor={demoMode ? colors.accent : colors.textMuted}
+                        />
+                    </View>
                 </View>
 
                 {/* EMERGENCY CONTACTS */}

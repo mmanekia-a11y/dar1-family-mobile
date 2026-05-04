@@ -40,17 +40,21 @@ import {
     type IncidentContext,
 } from '../utils/claudeService';
 import { useIncidentWebSocket } from '../utils/useIncidentWebSocket';
+import { startTranscriptSession, sendChunk, finalizeTranscriptSession } from '../utils/transcriptApi';
+import type { TranscriptSession } from '../types';
 import Geolocation from '@react-native-community/geolocation';
 import Config from 'react-native-config';
 import Voice from '@react-native-voice/voice';
 import { safeVoiceStart, safeVoiceStop } from '../utils/voiceMutex';
 import ResponderMessageBubble from '../components/ResponderMessageBubble';
+import FeedbackButton from '../components/FeedbackButton';
 import {
     postTelemetry,
     getActiveSessionId,
 } from '../utils/monitoringService';
 import { useWatchBridge } from '../utils/useWatchBridge';
 import { logger } from '../utils/logger';
+import { logEmergencyTriggered } from '../utils/analytics';
 
 
 type RootStackParamList = {
@@ -179,18 +183,45 @@ export default function TimelineScreen({ route, navigation }: Props) {
         isBackendId(incidentId) && !triggerSource && initialTimeline.length === 0
     );
 
+    // ── Transcript session ─────────────────────────────────
+    const transcriptSessionRef = useRef<TranscriptSession | null>(null);
+    const lastPartialSentAtRef = useRef<number>(0);
+
     const closingRef = useRef(false);
     const [preventBack, setPreventBack] = useState(!isResponder);
     const aiDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const lastProcessedMsgRef = useRef<string | null>(null);
     const liveTranscriptRef = useRef<string>('');
+    const transcriptTextScrollRef = useRef<ScrollView>(null);
+    useEffect(() => {
+        transcriptTextScrollRef.current?.scrollToEnd({ animated: false });
+    }, [liveTranscript]);
     // Ref so onWsMessage (stable [] deps) can read the current awaiting state without recreating
     const awaitingCategoryRef = useRef(awaitingCategorySelection);
     useEffect(() => { awaitingCategoryRef.current = awaitingCategorySelection; }, [awaitingCategorySelection]);
     useEffect(() => { liveTranscriptRef.current = liveTranscript; }, [liveTranscript]);
+    // Log emergency trigger once for new incidents (not resumes)
+    useEffect(() => {
+        if (triggerSource) {
+            logEmergencyTriggered({
+                category: currentCategory ?? 'generic',
+                trigger_source: triggerSource,
+                incident_id: incidentId,
+            });
+        }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
-    // ── Apple Watch — push live incident state ─────────────
-    const { sendIncidentUpdate } = useWatchBridge();
+    // ── Apple Watch — push live incident state / false alarm ───
+    const handleWatchCancelSOS = useCallback(async () => {
+        await workerCloseIncident(incidentId).catch(() => {});
+        clearActiveIncidentScreen();
+        closingRef.current = true;
+        setPreventBack(false);
+        navigation.goBack();
+    }, [incidentId, navigation]);
+
+    const { sendIncidentUpdate } = useWatchBridge({ onCancelSOS: handleWatchCancelSOS });
     useEffect(() => {
         sendIncidentUpdate({
             status: responderIncidentStatus === 'RESOLVED' ? 'resolved' : 'active',
@@ -552,11 +583,40 @@ export default function TimelineScreen({ route, navigation }: Props) {
 
         // Expose so other handlers (e.g. after recording stops) can restart listening
         startListeningRef.current = startListening;
+
         Voice.onSpeechPartialResults = (e) => {
-            setLiveTranscript(e.value?.[0] ?? '');
+            const cumulative = e.value?.[0] ?? '';
+            setLiveTranscript(cumulative);
+            // Throttle to ~400ms — commander gets live updates without flooding the connection.
+            const now = Date.now();
+            if (now - lastPartialSentAtRef.current < 400) return;
+            lastPartialSentAtRef.current = now;
+            const session = transcriptSessionRef.current;
+            if (!session) return;
+            // If the recognizer restarted (Voice.start() resets to ""), the new cumulative
+            // won't start with committedText. Reset the cursor so we don't slice into "".
+            const base = cumulative.startsWith(session.committedText) ? session.committedText : '';
+            if (base !== session.committedText) {
+                transcriptSessionRef.current = { ...session, committedText: '' };
+            }
+            const delta = cumulative.slice(base.length).trim();
+            if (!delta) return;
+            sendChunk(session.incidentId, session.sessionId, delta, session.chunkIndex, now - session.startedAt)
+                .catch(() => {});
         };
         Voice.onSpeechResults = (e) => {
-            setLiveTranscript(e.value?.[0] ?? '');
+            const cumulative = e.value?.[0] ?? '';
+            setLiveTranscript(cumulative);
+            // Always read the latest session state — partial handler may have reset committedText.
+            const session = transcriptSessionRef.current;
+            if (!session) return;
+            const base = cumulative.startsWith(session.committedText) ? session.committedText : '';
+            const delta = cumulative.slice(base.length).trim();
+            if (!delta) return;
+            sendChunk(session.incidentId, session.sessionId, delta, session.chunkIndex, Date.now() - session.startedAt)
+                .catch(() => {});
+            // Advance cursor and chunkIndex — next utterance gets a fresh slot.
+            transcriptSessionRef.current = { ...session, committedText: cumulative, chunkIndex: session.chunkIndex + 1 };
         };
         Voice.onSpeechEnd = () => {
             if (voiceActiveRef.current) {
@@ -783,6 +843,30 @@ export default function TimelineScreen({ route, navigation }: Props) {
         setSuggestedReplies([]);
     }, [statusInput, sendMessage]);
 
+    // Auto-start transcript session when the incident screen opens, finalize on close
+    useEffect(() => {
+        if (!isBackendId(incidentId)) return;
+        startTranscriptSession(incidentId)
+            .then(sid => {
+                transcriptSessionRef.current = {
+                    incidentId,
+                    sessionId: sid,
+                    startedAt: Date.now(),
+                    chunkIndex: 0,
+                    committedText: '',
+                };
+            })
+            .catch(() => {}); // non-fatal — chunks simply won't be sent
+
+        return () => {
+            const session = transcriptSessionRef.current;
+            transcriptSessionRef.current = null;
+            if (session && session.chunkIndex > 0) {
+                finalizeTranscriptSession(session.incidentId, session.sessionId).catch(() => {});
+            }
+        };
+    }, [incidentId]);
+
     const handleVoicePressIn = useCallback(async () => {
         if (isRecording) return;
         // Guard: the chunked background session recorder (from ShiftMode) uses the same
@@ -977,8 +1061,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                                 </Text>
                             </View>
                         </View>
-                        <TouchableOpacity>
-                        </TouchableOpacity>
+                        <FeedbackButton screenName="Timeline" />
                     </View>
 
                     {/* Row 2: Incident Number */}
@@ -1139,6 +1222,20 @@ export default function TimelineScreen({ route, navigation }: Props) {
                                 </View>
                             )}
 
+                            {/* ── Audio Transcript (finalized session) ── */}
+                            {entry.type === 'AUDIO_TRANSCRIPT' && (
+                                <View style={styles.ownMessageRow}>
+                                    <View style={styles.ownBubble}>
+                                        <View style={styles.liveTranscriptHeader}>
+                                            <Icon name="record-voice-over" size={12} color="rgba(255,255,255,0.7)" />
+                                            <Text style={[styles.liveTranscriptLabel, { color: 'rgba(255,255,255,0.7)' }]}>TRANSCRIPT</Text>
+                                        </View>
+                                        <Text style={styles.ownBubbleText}>{entry.content}</Text>
+                                        <Text style={styles.ownBubbleTime}>{entry.timestamp}</Text>
+                                    </View>
+                                </View>
+                            )}
+
                             {/* Suggested replies moved below timeline */}
 
                         </View>
@@ -1157,12 +1254,16 @@ export default function TimelineScreen({ route, navigation }: Props) {
                                 <Icon name="mic" size={12} color="#ef4444" />
                                 <Text style={styles.liveTranscriptLabel}>LISTENING...</Text>
                             </View>
-                            <Text
-                                style={styles.liveTranscriptText}
-                                numberOfLines={transcriptExpanded ? undefined : 2}
+                            <ScrollView
+                                ref={transcriptTextScrollRef}
+                                style={[liveTranscript.split('\n').length > 1 || liveTranscript.length > 40 ? { maxHeight: 40 } : { maxHeight: 20 }]}
+                                scrollEnabled={false}
+                                showsVerticalScrollIndicator={false}
                             >
-                                {liveTranscript}
-                            </Text>
+                                <Text style={styles.liveTranscriptText}>
+                                    {liveTranscript}
+                                </Text>
+                            </ScrollView>
                         </TouchableOpacity>
                     </View>
                 )}
@@ -1214,23 +1315,25 @@ export default function TimelineScreen({ route, navigation }: Props) {
                                 );
                             })}
                         </View>
-                        {aiContext && (
-                            <View style={styles.aiContextBanner}>
-                                <View style={styles.aiContextHeader}>
-                                    <Icon name="psychology" size={12} color="#6366f1" />
-                                    <Text style={styles.aiContextLabel}>AI UNDERSTANDS</Text>
-                                </View>
-                                <Text style={styles.aiContextSummary}>{aiContext.summary}</Text>
-                                {aiContext.keyFacts.length > 0 && (
-                                    <View style={styles.aiContextFacts}>
-                                        {aiContext.keyFacts.map((fact: string, fi: number) => (
-                                            <View key={fi} style={styles.aiContextFact}>
-                                                <Text style={styles.aiContextFactDot}>·</Text>
-                                                <Text style={styles.aiContextFactText}>{fact}</Text>
-                                            </View>
-                                        ))}
+                    </View>
+                )}
+
+                {/* AI context — persists independently of suggested replies */}
+                {aiContext && (
+                    <View style={[styles.aiContextBanner, { marginBottom: 14 }]}>
+                        <View style={styles.aiContextHeader}>
+                            <Icon name="psychology" size={12} color="#6366f1" />
+                            <Text style={styles.aiContextLabel}>AI UNDERSTANDS</Text>
+                        </View>
+                        <Text style={styles.aiContextSummary}>{aiContext.summary}</Text>
+                        {aiContext.keyFacts.length > 0 && (
+                            <View style={styles.aiContextFacts}>
+                                {aiContext.keyFacts.map((fact: string, fi: number) => (
+                                    <View key={fi} style={styles.aiContextFact}>
+                                        <Text style={styles.aiContextFactDot}>·</Text>
+                                        <Text style={styles.aiContextFactText}>{fact}</Text>
                                     </View>
-                                )}
+                                ))}
                             </View>
                         )}
                     </View>
@@ -1817,12 +1920,16 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             color: colors.accentRed,
             letterSpacing: 1,
         },
+        liveTranscriptScroll: {
+            maxHeight: 40,
+        },
         liveTranscriptText: {
             color: colors.isDark ? '#fca5a5' : colors.accentRed,
             fontSize: 12,
             lineHeight: 20,
             fontStyle: 'italic',
         },
+
     });
 }
 

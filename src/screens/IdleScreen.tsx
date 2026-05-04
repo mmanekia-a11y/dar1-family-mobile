@@ -252,7 +252,15 @@ export default function IdleScreen({ navigation }: Props) {
         return () => sub.remove();
     }, [handleSOSActivate]);
 
-    useWatchBridge({ onUrgentHelp: handleSOSActivate });
+    // Cancel a pending SOS countdown triggered from the watch ("False Alarm" button).
+    // If the countdown isn't running this is a no-op — active incidents must be
+    // cancelled from the Timeline/EmergencyActive screen using workerCloseIncident.
+    const handleWatchCancelSOS = useCallback(() => {
+        if (sosTimer.current) clearInterval(sosTimer.current);
+        setSosCountdown(null);
+    }, []);
+
+    useWatchBridge({ onUrgentHelp: handleSOSActivate, onCancelSOS: handleWatchCancelSOS });
 
     // Start pulsing animation
     const startPulseAnimation = () => {

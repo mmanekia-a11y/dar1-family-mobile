@@ -5,38 +5,14 @@
 
 import type { IncidentCategory } from '../types';
 import RNFS from 'react-native-fs';
-import Config from 'react-native-config';
+import { apiRequest } from './apiClient';
 
-const CLAUDE_API_KEY = Config.CLAUDE_API_KEY;
-const CLAUDE_MODEL = 'claude-sonnet-4-6';
-const CLAUDE_API_URL = 'https://api.anthropic.com/v1/messages';
-
-async function callClaude(prompt: string, maxTokens = 512): Promise<string> {
-    if (!CLAUDE_API_KEY) {
-        throw new Error('CLAUDE_API_KEY is not configured');
-    }
-
-    const response = await fetch(CLAUDE_API_URL, {
+async function callClaude(prompt: string, _maxTokens = 512): Promise<string> {
+    const response = await apiRequest<{ text: string }>('/ai/prompt', {
         method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': CLAUDE_API_KEY,
-            'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-            model: CLAUDE_MODEL,
-            max_tokens: maxTokens,
-            messages: [{ role: 'user', content: prompt }],
-        }),
+        body: { prompt },
     });
-
-    if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`Claude API error: ${response.status} ${errorText}`);
-    }
-
-    const data = await response.json();
-    return data.content?.[0]?.text ?? '';
+    return (response as any)?.text ?? '';
 }
 
 export type GeminiResponse = {

@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { Alert } from 'react-native';
+
 import type { AuthState, ResponderStatus } from '../types';
 import {
     getAuthState as loadAuthState,
@@ -9,6 +9,7 @@ import {
     registerDevice,
 } from '../utils/authService';
 import { setSessionExpiredHandler } from '../utils/apiClient';
+import { logLogin, setUserId, setUserRole } from '../utils/analytics';
 
 interface AuthContextType {
     authState: AuthState;
@@ -43,6 +44,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             try {
                 const stored = await loadAuthState();
                 setAuthState(stored);
+                if (stored.isAuthenticated) {
+                    // Best-effort — must be outside the try/catch so a Firebase
+                    // init delay never aborts the auth state load.
+                    setUserId(stored.responderProfile?.id ?? null);
+                    setUserRole(stored.role);
+                }
             } catch (error) {
                 console.error('Error loading auth state:', error);
             } finally {
@@ -57,17 +64,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setSessionExpiredHandler(async () => {
             await logoutResponder();
             setAuthState(defaultAuthState);
-            Alert.alert(
-                'Session Expired',
-                'Your session has expired. Please sign in again.',
-                [{ text: 'OK' }]
-            );
+            // App.tsx watches isAuthenticated and resets the stack to Login
         });
     }, []);
 
     const login = useCallback(async (email: string, password: string) => {
         const newState = await loginResponder(email, password);
         setAuthState(newState);
+        setUserId(newState.responderProfile?.id ?? null);
+        setUserRole(newState.role);
+        logLogin(newState.role);
 
         // Request notification permission and register device token (lazy import
         // so a missing native build doesn't crash the app on startup)
@@ -89,6 +95,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const logout = useCallback(async () => {
         await logoutResponder();
         setAuthState(defaultAuthState);
+        setUserId(null);
     }, []);
 
     const updateStatus = useCallback(async (status: ResponderStatus) => {

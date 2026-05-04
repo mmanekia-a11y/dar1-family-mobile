@@ -19,7 +19,9 @@ import { getAuthState } from '../utils/authService';
 type RootStackParamList = {
     Idle: undefined;
     Login: undefined;
+    SignUp: undefined;
     ResponderDashboard: undefined;
+    CommanderDashboard: undefined;
     LoneWorker: undefined;
     Settings: undefined;
 };
@@ -55,7 +57,8 @@ export default function LoginScreen({ navigation }: Props) {
 
             let targetRoute: keyof RootStackParamList = 'Idle';
             if (state.role === 'RESPONDER') targetRoute = 'ResponderDashboard';
-            else if (state.role === 'LONE_WORKER' || state.role === 'FACILITY_WORKER') targetRoute = 'LoneWorker';
+            else if (state.role === 'FACILITY_WORKER') targetRoute = 'CommanderDashboard';
+            else if (state.role === 'LONE_WORKER') targetRoute = 'LoneWorker';
 
             navigation.reset({
                 index: 0,
@@ -148,6 +151,16 @@ export default function LoginScreen({ navigation }: Props) {
                         ) : (
                             <Text style={styles.loginButtonText}>Sign In</Text>
                         )}
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                        style={styles.signUpLink}
+                        onPress={() => navigation.navigate('SignUp' as any)}
+                    >
+                        <Text style={styles.signUpLinkText}>
+                            Don't have an account?{' '}
+                            <Text style={styles.signUpLinkAccent}>Sign Up</Text>
+                        </Text>
                     </TouchableOpacity>
                 </View>
             </View>
@@ -250,6 +263,18 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             color: '#fff',
             fontSize: 16,
             fontWeight: '700',
+        },
+        signUpLink: {
+            alignItems: 'center',
+            marginTop: 20,
+        },
+        signUpLinkText: {
+            fontSize: 14,
+            color: colors.textMuted,
+        },
+        signUpLinkAccent: {
+            color: colors.accent,
+            fontWeight: '600',
         },
     });
 }

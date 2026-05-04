@@ -9,7 +9,6 @@ import {
     Vibration,
     Platform,
     PermissionsAndroid,
-    Modal,
     Dimensions,
     Image,
 } from 'react-native';
@@ -23,10 +22,13 @@ import { triggerSOS } from '../utils/sosApi';
 import { call911 } from '../utils/emergencyCall';
 import { EmergencyIntentEmitter } from '../modules/EmergencyIntentModule';
 import { useWatchBridge } from '../utils/useWatchBridge';
-import MapView, { Marker, Circle, PROVIDER_DEFAULT, PROVIDER_GOOGLE } from 'react-native-maps';
+import MapView, { Marker, Circle, Heatmap, PROVIDER_GOOGLE } from 'react-native-maps';
 import Config from 'react-native-config';
 import { useTheme } from '../contexts/ThemeContext';
+import { getDemoMode } from '../utils/storage';
 import HoldButton from '../components/HoldButton';
+import FeedbackButton from '../components/FeedbackButton';
+import type { WorkerTask } from '../types';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const SLIDER_WIDTH = Math.floor((SCREEN_WIDTH - 40 - 8) / 2);
@@ -47,6 +49,7 @@ type RootStackParamList = {
     ShiftMode: { sessionId: string | null; checkInInterval: number; locationOverride?: string; locationOverrideCoords?: { lat: number; lng: number } };
     Settings: undefined;
     EmergencyActive: { sessionId: string | null; locationOverride?: string };
+    TaskChecklist: { task: WorkerTask };
     Timeline: {
         category: string | null;
         incidentId: string;
@@ -55,6 +58,52 @@ type RootStackParamList = {
         triggerSource?: 'immediate' | 'slider';
         locationOverride?: string;
     };
+};
+
+// ── Crime zone types & data ────────────────────────────
+
+type CrimeZone = {
+    id: string;
+    latitude: number;
+    longitude: number;
+    radius: number; // metres
+    severity: number; // 0–10
+};
+
+
+// Demo crime zones for Austin, TX — replace with API data when backend is ready
+const CRIME_ZONES: CrimeZone[] = [
+    // Downtown / 6th St corridor — high violent crime
+    { id: 'cz1', latitude: 30.2672, longitude: -97.7431, radius: 500, severity: 9 },
+    // East 6th St — high
+    { id: 'cz2', latitude: 30.2601, longitude: -97.7219, radius: 320, severity: 8 },
+    // South Congress Ave — moderate
+    { id: 'cz3', latitude: 30.2468, longitude: -97.7502, radius: 280, severity: 5 },
+    // North Lamar / Hyde Park — low
+    { id: 'cz4', latitude: 30.3072, longitude: -97.7432, radius: 240, severity: 2 },
+    // Rundberg Lane area — high
+    { id: 'cz5', latitude: 30.3700, longitude: -97.7142, radius: 420, severity: 10 },
+    // MLK / Airport Blvd — moderate
+    { id: 'cz6', latitude: 30.2897, longitude: -97.7062, radius: 300, severity: 6 },
+    // UT Campus area — low
+    { id: 'cz7', latitude: 30.2849, longitude: -97.7341, radius: 200, severity: 3 },
+    // St. Elmo / South Austin — moderate
+    { id: 'cz8', latitude: 30.2213, longitude: -97.7650, radius: 260, severity: 5 },
+    // William Cannon / Slaughter area — moderate-high
+    { id: 'cz9', latitude: 30.1921, longitude: -97.7932, radius: 340, severity: 7 },
+    // Domain / North Austin — low
+    { id: 'cz10', latitude: 30.4025, longitude: -97.7230, radius: 210, severity: 2 },
+];
+
+// ── Mock next task ─────────────────────────────────────
+// TODO: replace with an API fetch from your scheduling backend
+const MOCK_NEXT_TASK: WorkerTask = {
+    id: '1',
+    patientName: 'Margaret Thompson',
+    patientAddress: '4821 Oak Street, Houston, TX 77004',
+    scheduledTime: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    taskType: 'home_visit',
+    notes: 'Regular wellness check. Patient has mobility limitations.',
 };
 
 type Props = {
@@ -101,12 +150,19 @@ export default function LoneWorkerScreen({ navigation }: Props) {
     const locationOverrideLabelRef = useRef<string | null>(null);
     const overrideCoordRef = useRef<{ lat: number; lng: number } | null>(null);
     const geocodeDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const [showLocationPicker, setShowLocationPicker] = useState(false);
-    const [pickerRegion, setPickerRegion] = useState<{ latitude: number; longitude: number; latitudeDelta: number; longitudeDelta: number } | null>(null);
+    const [locationPickMode, setLocationPickMode] = useState(false);
+    const pickRegionRef = useRef<{ latitude: number; longitude: number; latitudeDelta: number; longitudeDelta: number } | null>(null);
 
     // Live map location state
     const [mapLocation, setMapLocation] = useState<{ latitude: number; longitude: number } | null>(null);
     const mapRef = useRef<MapView>(null);
+
+    // Demo mode
+    const [demoMode, setDemoMode] = useState(false);
+
+    // Crime layer toggle
+    const [showCrimeLayer, setShowCrimeLayer] = useState(true);
+
 
     // Custom Marker Expansion State
     const [markerExpanded, setMarkerExpanded] = useState(false);
@@ -150,6 +206,8 @@ export default function LoneWorkerScreen({ navigation }: Props) {
         const unsubscribe = navigation.addListener('focus', () => {
             // Reset emergency state when returning from EmergencyActiveScreen or Timeline.
             setStatus('OK');
+            // Re-read demo mode in case it was toggled in Settings
+            getDemoMode().then(setDemoMode);
         });
         return unsubscribe;
     }, [navigation]);
@@ -494,137 +552,11 @@ export default function LoneWorkerScreen({ navigation }: Props) {
 
     const initialMapRegion = mapLocation
         ? { ...mapLocation, latitudeDelta: 0.008, longitudeDelta: 0.008 }
-        : { latitude: 29.7604, longitude: -95.3698, latitudeDelta: 0.04, longitudeDelta: 0.04 };
+        : { latitude: 30.2672, longitude: -97.7431, latitudeDelta: 0.18, longitudeDelta: 0.18 };
 
     return (
         <View style={styles.container}>
             <StatusBar translucent backgroundColor="transparent" barStyle={colors.statusBar} />
-
-            {/* ── Full-Screen Live Map Background ── */}
-            <MapView
-                ref={mapRef}
-                style={StyleSheet.absoluteFillObject}
-                provider={PROVIDER_GOOGLE}
-                customMapStyle={mode === 'dark' ? DARK_MAP_STYLE : LIGHT_MAP_STYLE}
-                initialRegion={initialMapRegion}
-                showsUserLocation={false}
-                showsMyLocationButton={false}
-                showsCompass={false}
-                showsTraffic={false}
-            >
-                {mapLocation && (
-                    <>
-                        <Circle
-                            center={mapLocation}
-                            radius={120}
-                            fillColor="rgba(16,185,129,0.10)"
-                            strokeColor="rgba(16,185,129,0.35)"
-                            strokeWidth={1.5}
-                        />
-                        <Marker
-                            key={locationOverride ?? 'gps'}
-                            coordinate={mapLocation}
-                            anchor={{ x: 0.5, y: 0.6 }}
-                            onPress={toggleMarkerExpand}
-                        >
-                            <View style={styles.mapMarkerContainer}>
-                                <Animated.View style={[styles.mapMarkerLine, {
-                                    opacity: markerExpandAnim,
-                                }]} />
-                                <Animated.View style={[styles.mapAvatarCircle, {
-                                    transform: [{ translateY: markerExpandAnim.interpolate({ inputRange: [0, 1], outputRange: [36, 0] }) }]
-                                }]}>
-                                    <View style={styles.mapAvatarInner}>
-                                        {avatarUri && !avatarError ? (
-                                            <Image
-                                                source={{ uri: avatarUri }}
-                                                style={styles.mapAvatarImage}
-                                                onError={() => setAvatarError(true)}
-                                            />
-                                        ) : (
-                                            <Text style={styles.mapAvatarInitial}>{userName.charAt(0).toUpperCase()}</Text>
-                                        )}
-                                    </View>
-                                </Animated.View>
-                                <Animated.View style={[styles.mapFloorDot, {
-                                    opacity: markerExpandAnim,
-                                    transform: [{ scale: markerExpandAnim.interpolate({ inputRange: [0, 1], outputRange: [0.01, 1] }) }]
-                                }]} />
-                            </View>
-                        </Marker>
-                    </>
-                )}
-            </MapView>
-
-            {/* ── Location Picker Modal ── */}
-            <Modal visible={showLocationPicker} animationType="slide" onRequestClose={() => setShowLocationPicker(false)}>
-                <View style={styles.pickerContainer}>
-                    <View style={styles.pickerHeader}>
-                        <TouchableOpacity onPress={() => setShowLocationPicker(false)} style={styles.pickerHeaderBtn}>
-                            <Icon name="close" size={24} color="#94a3b8" />
-                        </TouchableOpacity>
-                        <Text style={styles.pickerTitle}>Adjust Your Location</Text>
-                        <View style={{ width: 40 }} />
-                    </View>
-                    <Text style={styles.pickerHint}>Drag the map to position the pin on your exact location</Text>
-                    <View style={styles.pickerMapWrap}>
-                        {pickerRegion && (
-                            <MapView
-                                provider={PROVIDER_DEFAULT}
-                                style={{ flex: 1 }}
-                                userInterfaceStyle={mode === 'dark' ? 'dark' : 'light'}
-                                initialRegion={pickerRegion}
-                                onRegionChangeComplete={(region: any) => setPickerRegion(region)}
-                                showsUserLocation
-                            />
-                        )}
-                        <View pointerEvents="none" style={styles.pickerPin}>
-                            <Icon name="location-on" size={40} color="#ef4444" />
-                            <View style={styles.pickerPinShadow} />
-                        </View>
-                    </View>
-                    <View style={styles.pickerFooter}>
-                        <TouchableOpacity
-                            style={styles.pickerConfirmBtn}
-                            activeOpacity={0.85}
-                            onPress={async () => {
-                                if (!pickerRegion) return;
-                                try {
-                                    const GOOGLE_API_KEY = Config.GOOGLE_MAPS_API_KEY;
-                                    const res = await fetch(
-                                        `https://maps.googleapis.com/maps/api/geocode/json?latlng=${pickerRegion.latitude},${pickerRegion.longitude}&key=${GOOGLE_API_KEY}`
-                                    );
-                                    if (!res.ok) throw new Error('Google Maps Geocoding rate limited');
-                                    const data = await res.json();
-
-                                    if (data.status !== 'OK' || !data.results || data.results.length === 0) {
-                                        throw new Error(`Google Maps Geocoding failed: ${data.status}`);
-                                    }
-
-                                    const label = data.results[0].formatted_address.split(',').slice(0, 3).join(',').trim();
-                                    setLocationOverride(label);
-                                    locationOverrideLabelRef.current = label;
-                                } catch (e) {
-                                    setLocationOverride('Custom location');
-                                    locationOverrideLabelRef.current = 'Custom location';
-                                    console.log("Custom location set", e)
-                                }
-                                locationOverrideRef.current = true;
-                                overrideCoordRef.current = { lat: pickerRegion.latitude, lng: pickerRegion.longitude };
-                                setMapLocation({ latitude: pickerRegion.latitude, longitude: pickerRegion.longitude });
-                                mapRef.current?.animateToRegion(
-                                    { ...pickerRegion, latitudeDelta: 0.008, longitudeDelta: 0.008 },
-                                    800
-                                );
-                                setShowLocationPicker(false);
-                            }}
-                        >
-                            <Icon name="check" size={20} color="#fff" />
-                            <Text style={styles.pickerConfirmText}>Confirm Location</Text>
-                        </TouchableOpacity>
-                    </View>
-                </View>
-            </Modal>
 
             {/* ── Top Bar (glass) ── */}
             <View style={styles.topBar}>
@@ -633,9 +565,12 @@ export default function LoneWorkerScreen({ navigation }: Props) {
                         <Icon name="shield" size={18} color={colors.text} />
                         <Text style={styles.topBarLogo}>Shield</Text>
                     </View>
-                    <TouchableOpacity onPress={() => navigation.navigate('Settings')} style={styles.avatarBtn}>
-                        <Icon name="settings" size={22} color={colors.textMuted} />
-                    </TouchableOpacity>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                        <FeedbackButton screenName="LoneWorker" showLabel />
+                        <TouchableOpacity onPress={() => navigation.navigate('Settings')} style={styles.avatarBtn}>
+                            <Icon name="settings" size={22} color={colors.textMuted} />
+                        </TouchableOpacity>
+                    </View>
                 </View>
 
                 <View style={styles.topBarDivider} />
@@ -649,11 +584,11 @@ export default function LoneWorkerScreen({ navigation }: Props) {
                         style={styles.editLocationBtn}
                         onPress={() => {
                             const loc = latestLocationRef.current;
-                            setPickerRegion(loc ? {
+                            pickRegionRef.current = loc ? {
                                 latitude: loc.lat, longitude: loc.lng,
                                 latitudeDelta: 0.008, longitudeDelta: 0.008,
-                            } : { latitude: 29.7604, longitude: -95.3698, latitudeDelta: 0.008, longitudeDelta: 0.008 });
-                            setShowLocationPicker(true);
+                            } : { latitude: 30.2672, longitude: -97.7431, latitudeDelta: 0.008, longitudeDelta: 0.008 };
+                            setLocationPickMode(true);
                         }}
                         activeOpacity={0.7}
                     >
@@ -663,11 +598,214 @@ export default function LoneWorkerScreen({ navigation }: Props) {
                 </View>
             </View>
 
-            {/* ── Enter Safe Mode (below top bar) ── */}
-            <TouchableOpacity style={styles.safeModePill} onPress={handleUnsafeToggle} activeOpacity={0.85}>
-                <Icon name="visibility" size={14} color="#79AE6F" />
-                <Text style={styles.safeModePillText}>Enter Safe Mode</Text>
-            </TouchableOpacity>
+            {/* ── Map Area ── */}
+            <View style={styles.mapArea}>
+                <MapView
+                    ref={mapRef}
+                    style={StyleSheet.absoluteFillObject}
+                    provider={PROVIDER_GOOGLE}
+                    customMapStyle={mode === 'dark' ? DARK_MAP_STYLE : LIGHT_MAP_STYLE}
+                    initialRegion={initialMapRegion}
+                    showsUserLocation={false}
+                    showsMyLocationButton={false}
+                    showsCompass={false}
+                    showsTraffic={false}
+                    scrollEnabled={true}
+                    onRegionChangeComplete={(region) => {
+                        if (locationPickMode) pickRegionRef.current = region;
+                    }}
+                >
+                    {/* ── Crime heatmap ── */}
+                    {demoMode && !locationPickMode && showCrimeLayer && (() => {
+                        const HeatmapAny = Heatmap as any;
+                        return (
+                            <HeatmapAny
+                                points={CRIME_ZONES.map(z => ({
+                                    latitude: z.latitude,
+                                    longitude: z.longitude,
+                                    weight: z.severity,
+                                }))}
+                                radius={60}
+                                opacity={0.75}
+                                gradient={{
+                                    colors: ['#10b981', '#f59e0b', '#ef4444'],
+                                    startPoints: [0.2, 0.5, 0.8],
+                                    colorMapSize: 256,
+                                }}
+                            />
+                        );
+                    })()}
+
+                    {mapLocation && !locationPickMode && (
+                        <>
+                            <Circle
+                                center={mapLocation}
+                                radius={120}
+                                fillColor="rgba(16,185,129,0.10)"
+                                strokeColor="rgba(16,185,129,0.35)"
+                                strokeWidth={1.5}
+                            />
+                            <Marker
+                                key={locationOverride ?? 'gps'}
+                                coordinate={mapLocation}
+                                anchor={{ x: 0.5, y: 0.6 }}
+                                onPress={toggleMarkerExpand}
+                            >
+                                <View style={styles.mapMarkerContainer}>
+                                    <Animated.View style={[styles.mapMarkerLine, {
+                                        opacity: markerExpandAnim,
+                                    }]} />
+                                    <Animated.View style={[styles.mapAvatarCircle, {
+                                        transform: [{ translateY: markerExpandAnim.interpolate({ inputRange: [0, 1], outputRange: [36, 0] }) }]
+                                    }]}>
+                                        <View style={styles.mapAvatarInner}>
+                                            {avatarUri && !avatarError ? (
+                                                <Image
+                                                    source={{ uri: avatarUri }}
+                                                    style={styles.mapAvatarImage}
+                                                    onError={() => setAvatarError(true)}
+                                                />
+                                            ) : (
+                                                <Text style={styles.mapAvatarInitial}>{userName.charAt(0).toUpperCase()}</Text>
+                                            )}
+                                        </View>
+                                    </Animated.View>
+                                    <Animated.View style={[styles.mapFloorDot, {
+                                        opacity: markerExpandAnim,
+                                        transform: [{ scale: markerExpandAnim.interpolate({ inputRange: [0, 1], outputRange: [0.01, 1] }) }]
+                                    }]} />
+                                </View>
+                            </Marker>
+                        </>
+                    )}
+                </MapView>
+
+                {/* ── Location Pick Mode Overlay ── */}
+                {locationPickMode && (
+                    <>
+                        <View pointerEvents="none" style={styles.pickerPin}>
+                            <View style={styles.mapMarkerContainer}>
+                                <View style={styles.mapMarkerLine} />
+                                <View style={styles.mapAvatarCircle}>
+                                    <View style={styles.mapAvatarInner}>
+                                        {avatarUri && !avatarError ? (
+                                            <Image
+                                                source={{ uri: avatarUri }}
+                                                style={styles.mapAvatarImage}
+                                                onError={() => setAvatarError(true)}
+                                            />
+                                        ) : (
+                                            <Text style={styles.mapAvatarInitial}>{userName.charAt(0).toUpperCase()}</Text>
+                                        )}
+                                    </View>
+                                </View>
+                                <View style={styles.mapFloorDot} />
+                            </View>
+                        </View>
+                        <View style={styles.pickModeHint} pointerEvents="none">
+                            <Text style={styles.pickModeHintText}>Drag the map to move your location</Text>
+                        </View>
+                        <View style={styles.pickModeBar}>
+                            <TouchableOpacity
+                                style={styles.pickModeCancelBtn}
+                                activeOpacity={0.8}
+                                onPress={() => setLocationPickMode(false)}
+                            >
+                                <Icon name="close" size={18} color="#94a3b8" />
+                                <Text style={styles.pickModeCancelText}>Cancel</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                                style={styles.pickModeConfirmBtn}
+                                activeOpacity={0.85}
+                                onPress={async () => {
+                                    const region = pickRegionRef.current;
+                                    if (!region) { setLocationPickMode(false); return; }
+                                    try {
+                                        const GOOGLE_API_KEY = Config.GOOGLE_MAPS_API_KEY;
+                                        const res = await fetch(
+                                            `https://maps.googleapis.com/maps/api/geocode/json?latlng=${region.latitude},${region.longitude}&key=${GOOGLE_API_KEY}`
+                                        );
+                                        if (!res.ok) throw new Error('rate limited');
+                                        const data = await res.json();
+                                        if (data.status !== 'OK' || !data.results?.length) throw new Error(data.status);
+                                        const label = data.results[0].formatted_address.split(',').slice(0, 3).join(',').trim();
+                                        setLocationOverride(label);
+                                        locationOverrideLabelRef.current = label;
+                                    } catch {
+                                        setLocationOverride('Custom location');
+                                        locationOverrideLabelRef.current = 'Custom location';
+                                    }
+                                    locationOverrideRef.current = true;
+                                    overrideCoordRef.current = { lat: region.latitude, lng: region.longitude };
+                                    setMapLocation({ latitude: region.latitude, longitude: region.longitude });
+                                    setLocationPickMode(false);
+                                }}
+                            >
+                                <Icon name="check" size={18} color="#fff" />
+                                <Text style={styles.pickModeConfirmText}>Confirm Location</Text>
+                            </TouchableOpacity>
+                        </View>
+                    </>
+                )}
+
+                {/* ── Crime heatmap legend + toggle ── */}
+                {demoMode && !locationPickMode && (
+                    <View style={styles.crimeLegend}>
+                        {showCrimeLayer && ([
+                            { label: 'Low', color: '#10b981' },
+                            { label: 'Med', color: '#f59e0b' },
+                            { label: 'High', color: '#ef4444' },
+                        ] as const).map(({ label, color }) => (
+                            <View key={label} style={styles.crimeLegendItem}>
+                                <View style={[styles.crimeLegendDot, { backgroundColor: color }]} />
+                                <Text style={styles.crimeLegendText}>{label}</Text>
+                            </View>
+                        ))}
+                        {showCrimeLayer && <View style={styles.crimeLegendDivider} />}
+                        <TouchableOpacity
+                            style={styles.crimeToggleBtn}
+                            onPress={() => setShowCrimeLayer(v => !v)}
+                            activeOpacity={0.75}
+                        >
+                            <Icon
+                                name={showCrimeLayer ? 'layers' : 'layers-clear'}
+                                size={13}
+                                color={showCrimeLayer ? '#f59e0b' : colors.textMuted}
+                            />
+                            <Text style={[styles.crimeLegendText, { color: showCrimeLayer ? '#f59e0b' : colors.textMuted }]}>
+                                {showCrimeLayer ? 'Crime On' : 'Crime Off'}
+                            </Text>
+                        </TouchableOpacity>
+                    </View>
+                )}
+
+                {/* ── Next Task Card ── */}
+                {demoMode && !locationPickMode && (
+                    <TouchableOpacity
+                        style={styles.nextTaskCard}
+                        onPress={() => navigation.navigate('TaskChecklist', { task: MOCK_NEXT_TASK })}
+                        activeOpacity={0.85}
+                    >
+                        <View style={styles.nextTaskIconWrap}>
+                            <Icon name="person-pin" size={18} color="#10b981" />
+                        </View>
+                        <View style={styles.nextTaskBody}>
+                            <Text style={styles.nextTaskLabel}>NEXT TASK</Text>
+                            <Text style={styles.nextTaskName} numberOfLines={1}>{MOCK_NEXT_TASK.patientName}</Text>
+                            <Text style={styles.nextTaskAddress} numberOfLines={1}>{MOCK_NEXT_TASK.patientAddress}</Text>
+                        </View>
+                        <Icon name="chevron-right" size={20} color={colors.textMuted} />
+                    </TouchableOpacity>
+                )}
+
+                {/* ── Enter Safe Mode ── */}
+                {!locationPickMode && (
+                    <TouchableOpacity style={styles.safeModePill} onPress={handleUnsafeToggle} activeOpacity={0.85}>
+                        <Icon name="visibility" size={14} color="#79AE6F" />
+                        <Text style={styles.safeModePillText}>Enter Safe Mode</Text>
+                    </TouchableOpacity>
+                )}
+            </View>
 
             {/* ── Bottom: Hold Buttons ── */}
             <View style={styles.sliderBar}>
@@ -797,12 +935,13 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             letterSpacing: 0.5,
         },
 
+        // ── Map area ──
+        mapArea: {
+            flex: 1,
+        },
+
         // ── Top bar (glass) ──
         topBar: {
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            right: 0,
             flexDirection: 'column',
             paddingTop: 58,
             paddingHorizontal: 20,
@@ -911,10 +1050,61 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             flex: 1,
         },
 
+        // ── Next Task card (floating above safe mode pill) ──
+        nextTaskCard: {
+            position: 'absolute',
+            bottom: 62,
+            left: 16,
+            right: 16,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 12,
+            backgroundColor: colors.isDark ? 'rgba(7,11,20,0.88)' : 'rgba(255,255,255,0.95)',
+            borderRadius: 16,
+            borderWidth: 1,
+            borderColor: colors.isDark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.10)',
+            paddingHorizontal: 14,
+            paddingVertical: 12,
+            zIndex: 15,
+            shadowColor: '#000',
+            shadowOffset: { width: 0, height: 4 },
+            shadowOpacity: 0.3,
+            shadowRadius: 8,
+            elevation: 8,
+        },
+        nextTaskIconWrap: {
+            width: 36,
+            height: 36,
+            borderRadius: 18,
+            backgroundColor: 'rgba(16,185,129,0.15)',
+            alignItems: 'center',
+            justifyContent: 'center',
+        },
+        nextTaskBody: {
+            flex: 1,
+            gap: 1,
+        },
+        nextTaskLabel: {
+            fontSize: 9,
+            fontWeight: '800',
+            color: '#10b981',
+            letterSpacing: 1.2,
+        },
+        nextTaskName: {
+            fontSize: 14,
+            fontWeight: '700',
+            color: colors.text,
+        },
+        nextTaskAddress: {
+            fontSize: 11,
+            fontWeight: '500',
+            color: colors.textMuted,
+        },
+
         // ── Safe Mode pill (below top bar) ──
         safeModePill: {
             position: 'absolute',
-            bottom: 140,
+            bottom: 16,
             alignSelf: 'center',
             flexDirection: 'row',
             alignItems: 'center',
@@ -947,8 +1137,7 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         pickerTitle: { fontSize: 16, fontWeight: '700', color: colors.text },
         pickerHint: { fontSize: 12, color: colors.textMuted, textAlign: 'center', paddingHorizontal: 20, paddingVertical: 12 },
         pickerMapWrap: { flex: 1, position: 'relative' },
-        pickerPin: { position: 'absolute', top: '50%', left: '50%', marginLeft: -20, marginTop: -40, alignItems: 'center', zIndex: 10 },
-        pickerPinShadow: { width: 10, height: 4, borderRadius: 5, backgroundColor: '#00000055', marginTop: -4 },
+        pickerPin: { position: 'absolute', top: '50%', left: '50%', marginLeft: -30, marginTop: -70, zIndex: 10 },
         pickerFooter: { padding: 20, borderTopWidth: 1, borderTopColor: colors.bgCard },
         pickerConfirmBtn: {
             flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
@@ -980,10 +1169,6 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         cancelPanicText: { fontSize: 16, fontWeight: '800', color: colors.text, letterSpacing: 2 },
 
         sliderBar: {
-            position: 'absolute',
-            bottom: 0,
-            left: 0,
-            right: 0,
             paddingHorizontal: 20,
             paddingBottom: 44,
             paddingTop: 24,
@@ -1013,6 +1198,107 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
             gap: 8,
             alignItems: 'center',
             justifyContent: 'center',
+        },
+
+        // ── Crime zone legend ──
+        crimeLegend: {
+            position: 'absolute',
+            top: 16,
+            right: 16,
+            flexDirection: 'row',
+            gap: 8,
+            backgroundColor: colors.isDark ? 'rgba(7,11,20,0.82)' : 'rgba(255,255,255,0.90)',
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: colors.isDark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.08)',
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            zIndex: 15,
+        },
+        crimeLegendItem: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+        },
+        crimeLegendDot: {
+            width: 8,
+            height: 8,
+            borderRadius: 4,
+        },
+        crimeLegendText: {
+            fontSize: 10,
+            fontWeight: '700',
+            color: colors.textMuted,
+            letterSpacing: 0.3,
+        },
+        crimeLegendDivider: {
+            width: 1,
+            height: 12,
+            backgroundColor: colors.isDark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.12)',
+            marginHorizontal: 2,
+        },
+        crimeToggleBtn: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+        },
+
+        // ── Inline pick mode ──
+        pickModeHint: {
+            position: 'absolute',
+            top: 16,
+            alignSelf: 'center',
+            backgroundColor: colors.isDark ? 'rgba(7,11,20,0.82)' : 'rgba(255,255,255,0.90)',
+            borderRadius: 20,
+            paddingHorizontal: 16,
+            paddingVertical: 8,
+            zIndex: 15,
+        },
+        pickModeHintText: {
+            fontSize: 12,
+            color: colors.textMuted,
+            fontWeight: '600',
+        },
+        pickModeBar: {
+            position: 'absolute',
+            bottom: 16,
+            left: 16,
+            right: 16,
+            flexDirection: 'row',
+            gap: 10,
+            zIndex: 15,
+        },
+        pickModeCancelBtn: {
+            flex: 1,
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 6,
+            backgroundColor: colors.isDark ? 'rgba(7,11,20,0.88)' : 'rgba(255,255,255,0.95)',
+            borderRadius: 14,
+            paddingVertical: 14,
+            borderWidth: 1,
+            borderColor: colors.isDark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.10)',
+        },
+        pickModeCancelText: {
+            fontSize: 14,
+            fontWeight: '700',
+            color: colors.textMuted,
+        },
+        pickModeConfirmBtn: {
+            flex: 2,
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 8,
+            backgroundColor: '#10b981',
+            borderRadius: 14,
+            paddingVertical: 14,
+        },
+        pickModeConfirmText: {
+            fontSize: 14,
+            fontWeight: '700',
+            color: '#fff',
         },
     });
 }

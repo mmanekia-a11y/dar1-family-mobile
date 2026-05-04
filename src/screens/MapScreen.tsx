@@ -21,6 +21,7 @@ import { call911 } from '../utils/emergencyCall';
 import { useTheme } from '../contexts/ThemeContext';
 import { useAuth } from '../contexts/AuthContext';
 import HoldButton from '../components/HoldButton';
+import FeedbackButton from '../components/FeedbackButton';
 import { api } from '../utils/apiClient';
 
 // ── Types ──────────────────────────────────────────────
@@ -34,8 +35,31 @@ type RootStackParamList = {
 type Props = NativeStackScreenProps<RootStackParamList, 'Map'>;
 
 type MapMode = 'standard' | 'satellite' | 'hybrid';
+type MovementState = 'stationary' | 'walking' | 'running' | 'driving';
 
 const { width } = Dimensions.get('window');
+
+function getMovementState(speed: number | null): MovementState {
+    if (speed === null || speed < 0) return 'stationary';
+    if (speed < 0.5) return 'stationary';
+    if (speed < 2.5) return 'walking';
+    if (speed < 6) return 'running';
+    return 'driving';
+}
+
+const MOVEMENT_ICON: Record<MovementState, string> = {
+    stationary: 'person',
+    walking: 'directions-walk',
+    running: 'directions-run',
+    driving: 'directions-car',
+};
+
+const MOVEMENT_COLOR: Record<MovementState, string> = {
+    stationary: '#64748b',
+    walking: '#10b981',
+    running: '#f59e0b',
+    driving: '#3b82f6',
+};
 
 // ── Dark Map Style (Google) ────────────────────────────
 
@@ -77,8 +101,9 @@ export default function MapScreen({ route, navigation }: Props) {
     const [userLocation, setUserLocation] = useState<{ latitude: number; longitude: number } | null>(null);
     const [locationError, setLocationError] = useState<string | null>(null);
     const [mapMode, setMapMode] = useState<MapMode>('standard');
-    const [showPanel, setShowPanel] = useState(true);
+    const [showPanel] = useState(true);
     const [accuracyMeters, setAccuracyMeters] = useState<number | null>(null);
+    const [userSpeed, setUserSpeed] = useState<number | null>(null);
 
     // ── User avatar ──────────────────────────────────────
     const [avatarUri, setAvatarUri] = useState<string | null>(null);
@@ -135,9 +160,10 @@ export default function MapScreen({ route, navigation }: Props) {
         // Continue watching for live updates
         const watchId = Geolocation.watchPosition(
             (pos) => {
-                const { latitude, longitude, accuracy } = pos.coords;
+                const { latitude, longitude, accuracy, speed } = pos.coords;
                 setUserLocation({ latitude, longitude });
                 setAccuracyMeters(Math.round(accuracy));
+                setUserSpeed(speed ?? null);
                 setLocationError(null);
             },
             (err) => {
@@ -197,7 +223,7 @@ export default function MapScreen({ route, navigation }: Props) {
     }, [userLocation, incidentLat, incidentLng, hasIncidentLocation]);
 
     // ── Open in Maps app ─────────────────────────────────
-    const openDirections = useCallback(() => {
+    const openDirections = useCallback(async () => {
         const googleMapsUrl = Platform.select({
             ios: `comgooglemaps://?daddr=${incidentLat},${incidentLng}&directionsmode=driving`,
             android: `google.navigation:q=${incidentLat},${incidentLng}&mode=d`,
@@ -205,18 +231,18 @@ export default function MapScreen({ route, navigation }: Props) {
         const appleMapsUrl = `maps://?daddr=${incidentLat},${incidentLng}&dirflg=d`;
         const webFallback = `https://maps.google.com/maps?daddr=${incidentLat},${incidentLng}`;
 
-        Linking.canOpenURL(googleMapsUrl)
-            .then(supported => {
-                if (supported) return Linking.openURL(googleMapsUrl);
-                // Google Maps not installed — try Apple Maps on iOS
-                if (Platform.OS === 'ios') {
-                    return Linking.canOpenURL(appleMapsUrl).then(appleSupported => {
-                        return Linking.openURL(appleSupported ? appleMapsUrl : webFallback);
-                    });
-                }
-                return Linking.openURL(webFallback);
-            })
-            .catch(() => Linking.openURL(webFallback));
+        try {
+            const supported = await Linking.canOpenURL(googleMapsUrl);
+            if (supported) { await Linking.openURL(googleMapsUrl); return; }
+            if (Platform.OS === 'ios') {
+                const appleSupported = await Linking.canOpenURL(appleMapsUrl);
+                await Linking.openURL(appleSupported ? appleMapsUrl : webFallback);
+                return;
+            }
+            await Linking.openURL(webFallback);
+        } catch {
+            await Linking.openURL(webFallback);
+        }
     }, [incidentLat, incidentLng]);
 
     // ── Build route polyline (user → incident) ───────
@@ -246,7 +272,7 @@ export default function MapScreen({ route, navigation }: Props) {
             {/* ── Full-screen Map ── */}
             <MapView
                 ref={mapRef}
-                style={StyleSheet.absoluteFillObject}
+                style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }}
                 provider={PROVIDER_GOOGLE}
                 customMapStyle={colors.isDark && mapMode === 'standard' ? DARK_MAP_STYLE : undefined}
                 mapType={mapMode === 'standard' ? 'standard' : mapMode}
@@ -318,20 +344,30 @@ export default function MapScreen({ route, navigation }: Props) {
                             zIndex={1}
                         >
                             <View style={styles.userMarkerContainer}>
-                                <View style={styles.userAvatarCircle}>
-                                    <View style={styles.userAvatarInner}>
-                                        {avatarUri && !avatarError ? (
-                                            <Image
-                                                source={{ uri: avatarUri }}
-                                                style={styles.userAvatarImage}
-                                                onError={() => setAvatarError(true)}
-                                            />
-                                        ) : (
-                                            <Text style={styles.userAvatarInitial}>
-                                                {userName.charAt(0).toUpperCase()}
-                                            </Text>
-                                        )}
+                                <View style={{ position: 'relative' }}>
+                                    <View style={styles.userAvatarCircle}>
+                                        <View style={styles.userAvatarInner}>
+                                            {avatarUri && !avatarError ? (
+                                                <Image
+                                                    source={{ uri: avatarUri }}
+                                                    style={styles.userAvatarImage}
+                                                    onError={() => setAvatarError(true)}
+                                                />
+                                            ) : (
+                                                <Text style={styles.userAvatarInitial}>
+                                                    {userName.charAt(0).toUpperCase()}
+                                                </Text>
+                                            )}
+                                        </View>
                                     </View>
+                                    {(() => {
+                                        const state = getMovementState(userSpeed);
+                                        return (
+                                            <View style={[styles.movementBadge, { backgroundColor: MOVEMENT_COLOR[state] }]}>
+                                                <Icon name={MOVEMENT_ICON[state]} size={10} color="#fff" />
+                                            </View>
+                                        );
+                                    })()}
                                 </View>
                                 <View style={styles.userMarkerLine} />
                                 <View style={styles.userFloorDot} />
@@ -382,6 +418,7 @@ export default function MapScreen({ route, navigation }: Props) {
                 <TouchableOpacity style={styles.controlBtn} onPress={handleFitAll}>
                     <Icon name="fit-screen" size={20} color={colors.textSecondary} />
                 </TouchableOpacity>
+                <FeedbackButton screenName="Map" />
                 <TouchableOpacity
                     style={styles.controlBtn}
                     onPress={() => {
@@ -762,6 +799,18 @@ function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext')
         width: 2,
         height: 10,
         backgroundColor: `${colors.accentGreen}80`,
+    },
+    movementBadge: {
+        position: 'absolute',
+        bottom: -2,
+        right: -2,
+        width: 18,
+        height: 18,
+        borderRadius: 9,
+        alignItems: 'center',
+        justifyContent: 'center',
+        borderWidth: 2,
+        borderColor: '#ffffff',
     },
     userFloorDot: {
         width: 10,
