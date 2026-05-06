@@ -8,7 +8,7 @@ import {
     updateResponderStatus,
     registerDevice,
 } from '../utils/authService';
-import { setSessionExpiredHandler } from '../utils/apiClient';
+import { setSessionExpiredHandler, getAccessToken, setTokens } from '../utils/apiClient';
 import { logLogin, setUserId, setUserRole } from '../utils/analytics';
 
 interface AuthContextType {
@@ -45,6 +45,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 const stored = await loadAuthState();
                 setAuthState(stored);
                 if (stored.isAuthenticated) {
+                    // Restore the authenticated flag in apiClient so that API calls
+                    // are not blocked after a cold start with a valid stored session.
+                    const token = await getAccessToken();
+                    if (token) {
+                        await setTokens(token);
+                    }
                     // Best-effort — must be outside the try/catch so a Firebase
                     // init delay never aborts the auth state load.
                     setUserId(stored.responderProfile?.id ?? null);

@@ -12,9 +12,15 @@ const REFRESH_KEY = '@mantle_refresh_token';
 // ── Token Management ────────────────────────────────────
 
 let accessToken: string | null = null;
+let _isAuthenticated = false;
+
+export function isClientAuthenticated(): boolean {
+    return _isAuthenticated;
+}
 
 export async function setTokens(access: string, refresh?: string): Promise<void> {
     accessToken = access;
+    _isAuthenticated = true;
     await AsyncStorage.setItem(TOKEN_KEY, access);
     if (refresh) {
         await AsyncStorage.setItem(REFRESH_KEY, refresh);
@@ -29,6 +35,7 @@ export async function getAccessToken(): Promise<string | null> {
 
 export async function clearTokens(): Promise<void> {
     accessToken = null;
+    _isAuthenticated = false;
     await AsyncStorage.multiRemove([TOKEN_KEY, REFRESH_KEY]);
 }
 
@@ -98,6 +105,13 @@ export async function apiRequest<T>(
     } = options;
 
     const url = `${API_BASE_URL}${endpoint}`;
+
+    // Block any authenticated request if the client is not signed in.
+    // This prevents backend calls after a logout or 403 until the user
+    // logs in again (which calls setTokens and sets _isAuthenticated = true).
+    if (requiresAuth && !_isAuthenticated) {
+        throw new ApiError('Not authenticated. Please sign in.', 401);
+    }
 
     // Build headers
     const reqHeaders: Record<string, string> = {
