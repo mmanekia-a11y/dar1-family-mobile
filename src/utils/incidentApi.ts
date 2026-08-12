@@ -101,12 +101,12 @@ export async function fetchActiveIncidents(): Promise<BackendIncident[]> {
 }
 
 /**
- * Fetch ALL incidents including resolved.
+ * Fetch ALL incidents including resolved (org-scoped, flat list).
  */
 export async function fetchAllIncidents(): Promise<BackendIncident[]> {
     if (!getIsOnline()) return [];
     try {
-        const res = await apiRequest<any>('/incidents/mine');
+        const res = await apiRequest<any>('/incidents');
         return Array.isArray(res) ? res : res?.data ? (Array.isArray(res.data) ? res.data : []) : [];
     } catch (error) {
         logger.warn('Failed to fetch all incidents', error);
@@ -178,10 +178,10 @@ export async function fetchTimeline(incidentId: string, viewerIsResponder?: bool
             const isAi        = sType === 'edge_ai'        || mType === 'ai_action' || mType === 'ai_advice';
             const isInitiator = sType === 'initiator' || sType === 'lone_worker';
             const isResponder = sType === 'responder';
-            const isOperator  = sType === 'operator'  || sType === 'commander' || sType === 'human';
+            const isOperator  = sType === 'operator'  || sType === 'human';
 
             let senderDisplay: string;
-            if (isAi)             senderDisplay = 'MANTLE AI';
+            if (isAi)             senderDisplay = 'dar1';
             else if (isInitiator) senderDisplay = 'YOU';
             else if (isResponder) senderDisplay = `RESPONDER (${senderName || 'Responder'})`;
             else if (isOperator)  senderDisplay = senderName || 'DISPATCH CENTER';
@@ -215,7 +215,8 @@ export async function fetchIncidentDetail(incidentId: string): Promise<any> {
     try {
         const res = await apiRequest<any>(`/incidents/${incidentId}`);
         return res; // apiRequest already unwraps successResponse
-    } catch {
+    } catch (e) {
+        logger.warn('[IncidentAPI] fetchIncidentDetail failed:', e);
         return null;
     }
 }

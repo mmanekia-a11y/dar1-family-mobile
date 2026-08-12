@@ -23,7 +23,7 @@ import Voice, {
     SpeechErrorEvent,
 } from '@react-native-voice/voice';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { analyzeTranscriptWithAI, type ScoreEvent } from './safeScoreEngine';
+import { analyzeTranscriptWithAI, analyzeTranscript, type ScoreEvent } from './safeScoreEngine';
 import { safeVoiceStart, safeVoiceStop } from './voiceMutex';
 // import Geolocation from '@react-native-community/geolocation';
 
@@ -71,6 +71,11 @@ export class BackgroundListener {
     // callback multiple times from partial/final result events in one utterance.
     private lastScoreFireAt: Map<string, number> = new Map();
     private readonly SCORE_COOLDOWN_MS = 5_000;
+    // Throttle AI calls: only call the API if no keyword matched and at least
+    // this long has passed since the last AI call. Keyword hits use the local
+    // table and never touch the API.
+    private lastAICallAt = 0;
+    private readonly AI_CALL_INTERVAL_MS = 15_000;
 
     constructor() {
         this.setupVoiceHandlers();
@@ -274,22 +279,53 @@ export class BackgroundListener {
 
     // ── Voice Event Handlers ────────────────────────────
 
+    /**
+     * Score a transcript. Uses local keyword table first (no network). Only
+     * calls the AI API when no keyword matched AND the inter-call throttle
+     * has elapsed AND the transcript is long enough to be meaningful.
+     */
+    private scoreTranscript(transcript: string): void {
+        const keywordEvents = analyzeTranscript(transcript);
+
+        if (keywordEvents.length > 0) {
+            // Pick the highest-magnitude keyword match — no API call needed.
+            const best = keywordEvents.reduce((a, b) =>
+                Math.abs(b.delta) > Math.abs(a.delta) ? b : a
+            );
+            this.fireScoreEvent(best);
+            return;
+        }
+
+        // No keyword match — consider AI, but only for substantive transcripts
+        // and only if we haven't called recently.
+        const wordCount = transcript.trim().split(/\s+/).length;
+        const now = Date.now();
+        if (wordCount < 4 || now - this.lastAICallAt < this.AI_CALL_INTERVAL_MS) {
+            return;
+        }
+
+        this.lastAICallAt = now;
+        analyzeTranscriptWithAI(transcript)
+            .then((scoreEvent) => { if (scoreEvent) this.fireScoreEvent(scoreEvent); })
+            .catch((e) => console.warn('[BackgroundListener] AI score analysis failed:', e));
+    }
+
+    private fireScoreEvent(scoreEvent: ScoreEvent): void {
+        const now = Date.now();
+        const lastFired = this.lastScoreFireAt.get(scoreEvent.matchedPhrase) ?? 0;
+        if (now - lastFired >= this.SCORE_COOLDOWN_MS) {
+            this.lastScoreFireAt.set(scoreEvent.matchedPhrase, now);
+            this.onScoreChange?.(scoreEvent);
+        }
+    }
+
     private handleSpeechResults(event: SpeechResultsEvent): void {
         const results = event.value || [];
         if (results.length > 0 && results[0].trim()) {
             const topResult = results[0];
             this.onTranscript?.(topResult);
 
-            analyzeTranscriptWithAI(topResult).then((scoreEvent) => {
-                if (scoreEvent) {
-                    const now = Date.now();
-                    const lastFired = this.lastScoreFireAt.get(scoreEvent.matchedPhrase) ?? 0;
-                    if (now - lastFired >= this.SCORE_COOLDOWN_MS) {
-                        this.lastScoreFireAt.set(scoreEvent.matchedPhrase, now);
-                        this.onScoreChange?.(scoreEvent);
-                    }
-                }
-            }).catch((e) => console.warn('[BackgroundListener] Score analysis failed:', e));
+            this.scoreTranscript(topResult);
         }
         for (const text of results) {
             this.checkForPanicPhrase(text);

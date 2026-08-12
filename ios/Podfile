@@ -1,15 +1,29 @@
-# Resolve react_native_pods.rb with node to allow for hoisting
-require Pod::Executable.execute_command('node', ['-p',
-  'require.resolve(
-    "react-native/scripts/react_native_pods.rb",
-    {paths: [process.argv[1]]},
-  )', __dir__]).strip
+def node_require(script)
+  # Resolve script with node to allow for hoisting
+  require Pod::Executable.execute_command('node', ['-p',
+    "require.resolve(
+      '#{script}',
+      {paths: [process.argv[1]]},
+    )", __dir__]).strip
+end
 
-platform :ios, min_ios_version_supported
+node_require('react-native/scripts/react_native_pods.rb')
+node_require('react-native-permissions/scripts/setup.rb')
+
+workspace 'Dar1Family'
+# 15.5 (not RN's default 15.1) — required by RNMLKitTextRecognition (on-device card OCR).
+platform :ios, '15.5'
 # Disable New Architecture until @twilio/voice-react-native-sdk adds support.
 # Remove once Twilio ships a New-Arch-compatible release.
 ENV['RCT_NEW_ARCH_ENABLED'] = '0'
 prepare_react_native_project!
+
+# Only these permission handlers get compiled in — see src/utils/locationService.ts
+# for the "Always Allow" check that relies on LocationAlways.
+setup_permissions([
+  'LocationAlways',
+  'LocationWhenInUse',
+])
 
 linkage = ENV['USE_FRAMEWORKS']
 if linkage != nil
@@ -17,7 +31,7 @@ if linkage != nil
   use_frameworks! :linkage => linkage.to_sym
 end
 
-target 'Mantle' do
+target 'Dar1Family' do
   config = use_native_modules!
   use_modular_headers!
 
@@ -30,8 +44,9 @@ target 'Mantle' do
   # Google Maps SDK — required for react-native-maps PROVIDER_GOOGLE on iOS
   # The :subspecs => ['Google'] flag compiles the Google Fabric view classes
   # (RNMapsGoogleMapView, etc.) so New Architecture doesn't crash on nil class lookup
-  pod 'react-native-maps', path: '../node_modules/react-native-maps', :subspecs => ['Google']
+  pod 'react-native-maps', path: '../../../node_modules/react-native-maps', :subspecs => ['Google']
   pod 'Google-Maps-iOS-Utils'
+  pod 'RNAppleHealthKit', path: '../../../node_modules/react-native-health'
 
   post_install do |installer|
     # Allow GoogleMaps to build as a static framework alongside React Native

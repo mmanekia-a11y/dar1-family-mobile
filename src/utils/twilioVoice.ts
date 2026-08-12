@@ -14,7 +14,7 @@
 
 import { Voice, Call } from '@twilio/voice-react-native-sdk';
 import { PermissionsAndroid, Platform } from 'react-native';
-import { API_BASE_URL, getAccessToken } from './apiClient';
+import { API_BASE_URL, HEALTH_URL, getAccessToken } from './apiClient';
 import { logger } from './logger';
 
 async function ensureMicPermission(): Promise<void> {
@@ -33,6 +33,7 @@ async function ensureMicPermission(): Promise<void> {
     );
     logger.info('[TwilioVoice] mic permission result:', granted);
     if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+        logger.error('[TwilioVoice] Microphone permission denied');
         throw new Error('Microphone permission denied');
     }
 }
@@ -59,11 +60,17 @@ async function fetchVoiceToken(): Promise<string> {
         headers: { Authorization: `Bearer ${jwt}` },
     });
     logger.info('[TwilioVoice] /voice/token response status:', res.status);
-    if (!res.ok) throw new Error(`[TwilioVoice] Token fetch failed: ${res.status}`);
+    if (!res.ok) {
+        logger.error(`[TwilioVoice] Token fetch failed: ${res.status}`);
+        throw new Error(`[TwilioVoice] Token fetch failed: ${res.status}`);
+    }
     const body = await res.json();
     logger.info('[TwilioVoice] /voice/token body keys:', Object.keys(body ?? {}));
     const token: string = body?.token ?? body?.capability_token;
-    if (!token) throw new Error('[TwilioVoice] No token in response');
+    if (!token) {
+        logger.error('[TwilioVoice] No token in response:', body);
+        throw new Error('[TwilioVoice] No token in response');
+    }
     logger.info('[TwilioVoice] voice token received (length):', token.length);
     // Decode JWT payload to verify grants (base64 middle segment)
     try {
@@ -111,7 +118,10 @@ async function registerBackendCall(
     const body = await res.json();
     logger.info('[TwilioVoice] /voice/browser-call response body:', body);
     const callId: string = body?.id ?? body?.call_id;
-    if (!callId) throw new Error('[TwilioVoice] No call_id in browser-call response');
+    if (!callId) {
+        logger.error('[TwilioVoice] No call_id in browser-call response:', body);
+        throw new Error('[TwilioVoice] No call_id in browser-call response');
+    }
     return callId;
 }
 
@@ -144,7 +154,7 @@ export async function makeVoiceCall({ toNumber, incidentId, sessionId, callType 
 
     // 2b. Warm up the backend so Twilio's TwiML webhook doesn't hit a cold
     //     Render instance. Fire-and-forget — we don't block on the result.
-    fetch(`${API_BASE_URL}/auth/health`).catch(() => {});
+    fetch(HEALTH_URL).catch((e) => logger.warn('[TwilioVoice] Backend warm-up ping failed:', e));
 
     // 3. Connect — race against a 15 s timeout so a hung native call surfaces
     //    as an error instead of disappearing silently.

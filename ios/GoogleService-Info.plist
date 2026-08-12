@@ -9,7 +9,7 @@
 	<key>PLIST_VERSION</key>
 	<string>1</string>
 	<key>BUNDLE_ID</key>
-	<string>org.reactjs.native.Mantle</string>
+	<string>com.dar1.family</string>
 	<key>PROJECT_ID</key>
 	<string>mantle-bc972</string>
 	<key>STORAGE_BUCKET</key>
@@ -25,6 +25,6 @@
 	<key>IS_SIGNIN_ENABLED</key>
 	<true></true>
 	<key>GOOGLE_APP_ID</key>
-	<string>1:1084838618529:ios:76b9fe14ca388baae5d7e0</string>
+	<string>1:1084838618529:ios:8b6b4145480b09e3e5d7e0</string>
 </dict>
 </plist>

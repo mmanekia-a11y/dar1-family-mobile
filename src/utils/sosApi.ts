@@ -11,7 +11,7 @@
  *   (category selection, free text, or audio).
  */
 
-import { apiRequest, getIsOnline, getAccessToken } from './apiClient';
+import { apiRequest, getIsOnline, getAccessToken, API_BASE_URL } from './apiClient';
 import { logger } from './logger';
 
 export interface SOSResult {
@@ -125,7 +125,7 @@ export async function classifyIncident(
 
             const token = await getAccessToken();
             const res = await fetch(
-                `https://mantle-backend.onrender.com/api/v1/incidents/${incidentId}/classify`,
+                `${API_BASE_URL}/incidents/${incidentId}/classify`,
                 {
                     method: 'POST',
                     body: formData,

@@ -1,7 +1,7 @@
 /**
  * Media API — handles evidence uploads and retrieval.
  */
-import { apiRequest, getIsOnline, getAccessToken } from './apiClient';
+import { apiRequest, getIsOnline, getAccessToken, API_BASE_URL } from './apiClient';
 import { logger } from './logger';
 
 // ── Types ─────────────────────────────────────────────────
@@ -40,7 +40,7 @@ export async function fetchEvidence(incidentId: string): Promise<EvidenceItem[]>
  */
 export async function getEvidenceFileUrl(evidenceId: string): Promise<string> {
     const token = await getAccessToken();
-    const base = `https://mantle-backend.onrender.com/api/v1/evidence/${evidenceId}/file`;
+    const base = `${API_BASE_URL}/evidence/${evidenceId}/file`;
     return token ? `${base}?token=${encodeURIComponent(token)}` : base;
 }
 
@@ -72,7 +72,7 @@ export async function uploadMedia(
         const { getAccessToken } = require('./apiClient');
         const token = await getAccessToken();
 
-        const response = await fetch(`https://mantle-backend.onrender.com/api/v1/incidents/${incidentId}/evidence`, {
+        const response = await fetch(`${API_BASE_URL}/incidents/${incidentId}/evidence`, {
             method: 'POST',
             body: formData,
             headers: {

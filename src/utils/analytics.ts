@@ -1,77 +1,98 @@
-import analytics from '@react-native-firebase/analytics';
+import {
+  getAnalytics,
+  logEvent,
+  setUserId as firebaseSetUserId,
+  setUserProperty,
+} from '@react-native-firebase/analytics';
+import { getApp } from '@react-native-firebase/app';
+import { posthog } from './posthog';
 
-// analytics() itself can throw synchronously if the native Firebase module
-// hasn't registered yet (e.g. very early startup). Every function here wraps
-// the call in try/catch so analytics issues never crash app logic.
-
-function safeAnalytics() {
+function fa() {
   try {
-    return analytics();
+    return getAnalytics(getApp());
   } catch {
     return null;
   }
 }
 
-/** Log a screen view. Called automatically by NavigationContainer in App.tsx. */
 export function logScreenView(screenName: string, screenClass?: string) {
-  safeAnalytics()?.logScreenView({
-    screen_name: screenName,
-    screen_class: screenClass ?? screenName,
-  }).catch(() => {});
+  const a = fa();
+  if (a) logEvent(a, 'screen_view', { firebase_screen: screenName, firebase_screen_class: screenClass ?? screenName }).catch(() => {});
+  posthog.screen(screenName);
 }
 
-/** Log when a user triggers an SOS / emergency incident. */
 export function logEmergencyTriggered(params: {
   category: string;
   trigger_source: 'immediate' | 'slider' | string;
   incident_id: string;
 }) {
-  safeAnalytics()?.logEvent('emergency_triggered', params).catch(() => {});
+  const a = fa();
+  if (a) logEvent(a, 'emergency_triggered', params).catch(() => {});
+  posthog.capture('emergency_triggered', params);
 }
 
-/** Log when an incident is resolved / closed out. */
 export function logIncidentClosed(params: {
   incident_id: string;
   category: string;
 }) {
-  safeAnalytics()?.logEvent('incident_closed', params).catch(() => {});
+  const a = fa();
+  if (a) logEvent(a, 'incident_closed', params).catch(() => {});
+  posthog.capture('incident_closed', params);
 }
 
-/** Log when a responder accepts an incoming alert. */
 export function logAlertAccepted(params: { incident_id: string }) {
-  safeAnalytics()?.logEvent('alert_accepted', params).catch(() => {});
+  const a = fa();
+  if (a) logEvent(a, 'alert_accepted', params).catch(() => {});
+  posthog.capture('alert_accepted', params);
 }
 
-/** Log when a responder declines an incoming alert. */
 export function logAlertDeclined(params: { incident_id: string }) {
-  safeAnalytics()?.logEvent('alert_declined', params).catch(() => {});
+  const a = fa();
+  if (a) logEvent(a, 'alert_declined', params).catch(() => {});
+  posthog.capture('alert_declined', params);
 }
 
-/** Log a shift check-in event (lone worker). */
 export function logShiftCheckin(params: { session_id: string }) {
-  safeAnalytics()?.logEvent('shift_checkin', params).catch(() => {});
+  const a = fa();
+  if (a) logEvent(a, 'shift_checkin', params).catch(() => {});
+  posthog.capture('shift_checkin', params);
 }
 
-/** Log when lone-worker emergency is activated from ShiftMode. */
 export function logShiftEmergencyActivated(params: { session_id: string }) {
-  safeAnalytics()?.logEvent('shift_emergency_activated', params).catch(() => {});
+  const a = fa();
+  if (a) logEvent(a, 'shift_emergency_activated', params).catch(() => {});
+  posthog.capture('shift_emergency_activated', params);
 }
 
-/** Log login. Pass the user role so you can segment by role in Firebase. */
 export function logLogin(role: string) {
-  safeAnalytics()?.logLogin({ method: role }).catch(() => {});
+  const a = fa();
+  if (a) logEvent(a, 'login', { method: role }).catch(() => {});
+  posthog.capture('login', { method: role });
 }
 
-/** Log sign-up. */
 export function logSignUp(role: string) {
-  safeAnalytics()?.logSignUpEvent({ method: role }).catch(() => {});
+  const a = fa();
+  if (a) logEvent(a, 'sign_up', { method: role }).catch(() => {});
+  posthog.capture('sign_up', { method: role });
 }
 
-/** Set persistent user properties so all subsequent events are enriched. */
 export function setUserRole(role: string) {
-  safeAnalytics()?.setUserProperty('role', role).catch(() => {});
+  const a = fa();
+  if (a) setUserProperty(a, 'role', role).catch(() => {});
+  posthog.register({ role });
 }
 
-export function setUserId(uid: string | null) {
-  safeAnalytics()?.setUserId(uid).catch(() => {});
+export function setUserId(uid: string | null, traits?: { name?: string; email?: string }) {
+  const a = fa();
+  if (a) firebaseSetUserId(a, uid).catch(() => {});
+  if (uid) {
+    posthog.identify(uid, traits ?? {});
+  } else {
+    posthog.reset();
+  }
+}
+
+export function setUserOrg(orgId: string, orgName: string, orgType?: string) {
+  posthog.group('organization', orgId, { name: orgName, type: orgType });
+  posthog.register({ org_id: orgId, org_name: orgName });
 }

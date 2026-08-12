@@ -239,22 +239,88 @@ export async function postTelemetry(
     }
 }
 
-// ── User Location ─────────────────────────────────────────
+// ── Location Batch Upload ─────────────────────────────────
 
-// Throttle: only PATCH /users/me once every 30 seconds (dispatch map visibility)
-let _lastLocationPatchAt = 0;
-const LOCATION_PATCH_INTERVAL_MS = 30_000;
+interface LocationPoint {
+    lat: number;
+    lng: number;
+    recorded_at: string;
+    accuracy_m?: number;
+    altitude_m?: number;
+    speed_mps?: number;
+    heading_deg?: number;
+}
+
+const _locationBuffer: LocationPoint[] = [];
+let _batchTimer: ReturnType<typeof setInterval> | null = null;
+const BATCH_FLUSH_INTERVAL_MS = 60_000;
 
 /**
- * Ping the dedicated location endpoint during active monitoring sessions.
- * Called on every GPS tick — no throttle needed, backend expects frequent updates.
+ * Queue a GPS fix for batch upload to /monitoring/location/batch.
+ * The buffer auto-flushes every 60 s. Points are deduplicated server-side
+ * (within 15 m / 30 s of the previous stored point).
+ */
+export function bufferLocationPoint(
+    lat: number,
+    lng: number,
+    accuracy_m?: number,
+    speed_mps?: number | null,
+): void {
+    _locationBuffer.push({
+        lat,
+        lng,
+        ...(accuracy_m != null ? { accuracy_m: Math.round(accuracy_m) } : {}),
+        ...(speed_mps != null ? { speed_mps } : {}),
+        recorded_at: new Date().toISOString(),
+    });
+    if (_batchTimer === null) {
+        _batchTimer = setInterval(flushLocationBatch, BATCH_FLUSH_INTERVAL_MS);
+    }
+}
+
+/**
+ * Immediately flush buffered location points to the server.
+ * Returns the server's {stored, dropped} tally, or null on failure.
+ * On failure the points are returned to the front of the buffer for retry.
+ */
+export async function flushLocationBatch(): Promise<{ stored: number; dropped: number } | null> {
+    if (_locationBuffer.length === 0 || !getIsOnline()) return null;
+    const points = _locationBuffer.splice(0);
+    try {
+        const res = await apiRequest<{ stored: number; dropped: number }>(
+            '/monitoring/location/batch',
+            { method: 'POST', body: { locations: points } },
+        );
+        logger.info('[Location] Batch upload:', (res as any)?.stored ?? '?', 'stored');
+        return (res as any) ?? null;
+    } catch (e) {
+        // Re-queue points so they aren't lost; cap buffer to avoid unbounded growth
+        _locationBuffer.unshift(...points.slice(0, 500 - _locationBuffer.length));
+        logger.warn('[Location] Batch upload failed, buffered for retry', e);
+        return null;
+    }
+}
+
+// ── User Location ─────────────────────────────────────────
+
+// Throttle: only PATCH /users/me once every 10 seconds (dispatch map visibility)
+let _lastLocationPatchAt = 0;
+const LOCATION_PATCH_INTERVAL_MS = 10_000;
+
+/**
+ * Ping location during active monitoring sessions via the telemetry event endpoint.
+ * Falls back silently when no session is active or the device is offline.
  */
 export async function pingLocation(lat: number, lng: number, accuracy_m?: number): Promise<void> {
     if (!getIsOnline()) return;
+    const sessionId = await getActiveSessionId();
+    if (!sessionId) return;
     try {
-        await apiRequest('/monitoring/location', {
+        await apiRequest(`/monitoring/sessions/${sessionId}/telemetry`, {
             method: 'POST',
-            body: { lat, lng, accuracy_m: accuracy_m ?? 0 },
+            body: {
+                events: [{ event_type: 'location', data: { lat, lng, accuracy_m: accuracy_m ?? 0 } }],
+            },
         });
     } catch (e) {
         logger.warn('[Location] Location ping failed', e);
@@ -263,7 +329,7 @@ export async function pingLocation(lat: number, lng: number, accuracy_m?: number
 
 /**
  * Update the authenticated user's last_location on their profile.
- * Throttled to 30s — keeps the dispatch map current without hammering the API.
+ * Throttled to 10s — keeps the dispatch map current without hammering the API.
  * Called regardless of whether a session is active.
  */
 export async function updateUserLocation(lat: number, lng: number): Promise<void> {

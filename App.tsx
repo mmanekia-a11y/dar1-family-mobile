@@ -1,119 +1,94 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { ActivityIndicator, DeviceEventEmitter, Linking, View } from 'react-native';
+import React, { useEffect, useRef } from 'react';
+import { View } from 'react-native';
+import CircularSpinner from './src/components/CircularSpinner';
+import notifee, { EventType } from '@notifee/react-native';
+import messaging from '@react-native-firebase/messaging';
+import { handleFCMMessage, consumePendingNotificationData } from './src/utils/notificationService';
+import { registerDevice } from './src/utils/authService';
+import { subscribeToLocation } from './src/utils/locationService';
+import { updateUserLocation, bufferLocationPoint } from './src/utils/monitoringService';
 import { NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';
 import { logScreenView } from './src/utils/analytics';
+import { PostHogProvider } from 'posthog-react-native';
+import { posthog } from './src/utils/posthog';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AuthProvider, useAuth } from './src/contexts/AuthContext';
 import { ThemeProvider, useTheme } from './src/contexts/ThemeContext';
-import IdleScreen from './src/screens/IdleScreen';
-import TimelineScreen from './src/screens/TimelineScreen';
-import MapScreen from './src/screens/MapScreen';
-import SOPScreen from './src/screens/SOPScreen';
-import SummaryScreen from './src/screens/SummaryScreen';
-import SettingsScreen from './src/screens/SettingsScreen';
+import { AppModeProvider } from './src/contexts/AppModeContext';
+import { RoutineProvider } from './src/care/RoutineContext';
 import LoginScreen from './src/screens/LoginScreen';
-import ResponderDashboardScreen from './src/screens/ResponderDashboardScreen';
-import IncomingAlertScreen from './src/screens/IncomingAlertScreen';
-import IncidentCloseoutScreen from './src/screens/IncidentCloseoutScreen';
-import OnboardingScreen from './src/screens/OnboardingScreen';
-import IncidentHistoryScreen from './src/screens/IncidentHistoryScreen';
-import MedicalIDScreen from './src/screens/MedicalIDScreen';
-import LoneWorkerScreen from './src/screens/LoneWorkerScreen';
-import ShiftModeScreen from './src/screens/ShiftModeScreen';
-import EmergencyActiveScreen from './src/screens/EmergencyActiveScreen';
-import SignUpScreen from './src/screens/SignUpScreen';
-import TaskChecklistScreen from './src/screens/TaskChecklistScreen';
-import CommanderDashboardScreen from './src/screens/CommanderDashboardScreen';
-import {
-  hasCompletedOnboarding,
-  loadActiveIncidentScreen,
-  clearActiveIncidentScreen,
-  type ActiveIncidentScreen,
-} from './src/utils/storage';
-import type {
-  IncidentCategory,
-  TimelineEntry,
-  LocationData,
-  IncidentSummary,
-  Incident,
-  WorkerTask,
-} from './src/types';
+import PhoneAuthScreen from './src/screens/b2c/PhoneAuthScreen';
+import InviteAcceptScreen from './src/screens/b2c/InviteAcceptScreen';
+import HomeScreen from './src/screens/HomeScreen';
+import RoutineSetupScreen from './src/screens/RoutineSetupScreen';
+import CalendarScreen from './src/screens/CalendarScreen';
+import MyPeopleScreen from './src/screens/MyPeopleScreen';
+import LocationScreen from './src/screens/LocationScreen';
+import ResourcesScreen from './src/screens/ResourcesScreen';
+import ActivityHistoryScreen from './src/screens/ActivityHistoryScreen';
+import SafeWellbeingScreen from './src/screens/SafeWellbeingScreen';
+import SettingsScreen from './src/screens/SettingsScreen';
+import GroupChatScreen from './src/screens/GroupChatScreen';
+import DirectChatScreen from './src/screens/DirectChatScreen';
+import MessagingInboxScreen from './src/screens/MessagingInboxScreen';
+import Dar1Screen from './src/screens/Dar1Screen';
+import TimelineScreen from './src/screens/TimelineScreen';
+import CircleInviteScreen from './src/screens/b2c/CircleInviteScreen';
 
 export type RootStackParamList = {
-  // Onboarding
-  Onboarding: undefined;
-  // User screens
-  Idle: undefined;
-  Timeline: {
-    category: IncidentCategory;
-    incidentId: string;
-    incidentNumber: string;
-    initialTimeline: TimelineEntry[];
-    triggerSource?: 'immediate' | 'slider';
-    fromScreen?: 'ShiftMode';
-    locationOverride?: string;
-  };
-  Map: {
-    category: IncidentCategory;
-    incidentId: string;
-    incidentLocation?: LocationData;
-  };
-  SOP: {
-    category: IncidentCategory;
-    incidentId: string;
-  };
-  Summary: {
-    incidentId: string;
-    category: IncidentCategory;
-    incidentData?: IncidentSummary;
-  };
-  Settings: undefined;
-  IncidentHistory: undefined;
-  LoneWorker: undefined;
-  TaskChecklist: { task: WorkerTask };
-  ShiftMode: { sessionId: string | null; checkInInterval: number; locationOverride?: string; locationOverrideCoords?: { lat: number; lng: number } };
-  EmergencyActive: { sessionId: string | null; fromScreen?: 'ShiftMode'; locationOverride?: string };
-  MedicalID: undefined;
-  // Auth & Responder screens
   Login: undefined;
-  SignUp: undefined;
-  ResponderDashboard: undefined;
-  CommanderDashboard: undefined;
-  IncomingAlert: {
-    incident: Incident;
-  };
-  IncidentCloseout: {
-    incidentId: string;
-    category: IncidentCategory;
-  };
+  PhoneAuth: undefined;
+  InviteAccept: { shortCode?: string; phoneNumber?: string } | undefined;
+  Home: undefined;
+  Settings: undefined;
+  Location: undefined;
+  Calendar: undefined;
+  MyPeople: undefined;
+  Resources: undefined;
+  ActivityHistory: undefined;
+  SafeWellbeing: undefined;
+  RoutineSetup: undefined;
+  Dar1: undefined;
+  GroupChat: { pendingMessage?: string } | undefined;
+  Timeline: { category: import('./src/types').IncidentCategory; incidentId: string; incidentNumber: string; initialTimeline: import('./src/types').TimelineEntry[]; triggerSource?: 'immediate' | 'slider' };
+  MessagingInbox: undefined;
+  DirectChat: { personId: string; personName: string; personInitials: string; personColor: string; personRelation: string; personPhotoUri?: string | null };
+  CircleInvite: undefined;
 };
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
-// Module-level ref so recovery navigation can be triggered after the
-// NavigationContainer is mounted (even from outside screen components).
 const navigationRef = createNavigationContainerRef<RootStackParamList>();
 const routeNameRef = { current: undefined as string | undefined };
 
 function AppNavigator() {
-  const { authState, isLoading } = useAuth();
-  const { colors } = useTheme();
-  const [hasOnboarded, setHasOnboarded] = useState<boolean | null>(null);
-  // undefined = not yet loaded; null = loaded, nothing to recover
-  const [recoveredScreen, setRecoveredScreen] = useState<ActiveIncidentScreen | null | undefined>(undefined);
-  const recoveryHandled = useRef(false);
+  const { authState, isLoading, subscriptionExpired } = useAuth();
+  const { colors, mode } = useTheme();
   const prevAuthenticated = useRef(authState.isAuthenticated);
 
   useEffect(() => {
-    Promise.all([
-      hasCompletedOnboarding().then(setHasOnboarded),
-      loadActiveIncidentScreen().then(s => setRecoveredScreen(s ?? null)),
-    ]);
-  }, []);
+    if (subscriptionExpired && navigationRef.isReady()) {
+      navigationRef.navigate('InviteAccept', undefined);
+    }
+  }, [subscriptionExpired]);
 
-  // Navigate to Login whenever the user transitions from authenticated → unauthenticated
-  // (covers both manual logout and token expiry forcing a session clear).
+  // Reports location to the backend for as long as the app process is alive
+  // and the user is authenticated — independent of which screen is open, so
+  // a user who never opens Location still shows up for their circle.
+  useEffect(() => {
+    if (!authState.isAuthenticated) return;
+    const unsubscribe = subscribeToLocation(c => {
+      updateUserLocation(c.latitude, c.longitude);
+      bufferLocationPoint(c.latitude, c.longitude, c.accuracy, c.speed ?? undefined);
+    });
+    return unsubscribe;
+  }, [authState.isAuthenticated]);
+
+  // Post-login navigation to Home is handled explicitly by each login
+  // screen once its own login call (memberships + prefs + FCM) fully resolves.
+  // We only react here to a logout (authenticated -> not), which can happen
+  // with no login screen mounted (e.g. session-expired handler mid-app).
   useEffect(() => {
     const wasAuthenticated = prevAuthenticated.current;
     prevAuthenticated.current = authState.isAuthenticated;
@@ -123,54 +98,20 @@ function AppNavigator() {
     }
   }, [authState.isAuthenticated]);
 
-  // Once the navigator is rendered and a recovered screen exists, navigate to it.
-  useEffect(() => {
-    if (!recoveredScreen || !authState.isAuthenticated || recoveryHandled.current) return;
-
-    const tryNavigate = () => {
-      if (navigationRef.isReady()) {
-        recoveryHandled.current = true;
-        clearActiveIncidentScreen();
-        const { screen, params } = recoveredScreen;
-        if (screen === 'Timeline') {
-          navigationRef.navigate('Timeline', {
-            category: params.category as any,
-            incidentId: params.incidentId,
-            incidentNumber: params.incidentNumber,
-            initialTimeline: [], // will be re-fetched from backend on mount
-          });
-        } else if (screen === 'IncidentCloseout') {
-          navigationRef.navigate('IncidentCloseout', {
-            incidentId: params.incidentId,
-            category: params.category as any,
-          });
-        }
-      } else {
-        setTimeout(tryNavigate, 50);
-      }
-    };
-    tryNavigate();
-  }, [recoveredScreen, authState.isAuthenticated]);
-
-  if (isLoading || hasOnboarded === null || recoveredScreen === undefined) {
+  if (isLoading) {
+    // Matches HomeScreen's own background (not ThemeContext's colors.bg*)
+    // so there's no flash of color when this gate hands off to Home.
+    const homeBg = mode === 'light' ? '#f7f7f7' : '#191B21';
     return (
-      <View style={{ flex: 1, backgroundColor: colors.bgTertiary, alignItems: 'center', justifyContent: 'center' }}>
-        <ActivityIndicator size="large" color={colors.accent} />
+      <View style={{ flex: 1, backgroundColor: homeBg, alignItems: 'center', justifyContent: 'center' }}>
+        <CircularSpinner size={40} color={colors.accent} />
       </View>
     );
   }
 
-  const isResponder = authState.isAuthenticated && authState.role === 'RESPONDER';
-  const isLoneWorker = authState.isAuthenticated && authState.role === 'LONE_WORKER';
-  const isCommander = authState.isAuthenticated && authState.role === 'FACILITY_WORKER';
-
-  const getInitialRoute = () => {
+  const getInitialRoute = (): keyof RootStackParamList => {
     if (!authState.isAuthenticated) return 'Login';
-    if (isResponder) return 'ResponderDashboard';
-    if (isCommander) return 'CommanderDashboard';
-    if (isLoneWorker) return 'LoneWorker';
-    if (!hasOnboarded) return 'Onboarding';
-    return 'Idle';
+    return 'Home';
   };
 
   return (
@@ -180,78 +121,124 @@ function AppNavigator() {
         contentStyle: { backgroundColor: colors.bgTertiary },
       }}
       initialRouteName={getInitialRoute()}>
-      {/* Onboarding */}
-      <Stack.Screen name="Onboarding" component={OnboardingScreen} />
-      {/* Shared screens */}
-      <Stack.Screen name="Idle" component={IdleScreen} />
-      <Stack.Screen name="Timeline" component={TimelineScreen} />
-      <Stack.Screen name="Map" component={MapScreen} />
-      <Stack.Screen name="SOP" component={SOPScreen} />
-      <Stack.Screen name="Summary" component={SummaryScreen} />
-      <Stack.Screen name="Settings" component={SettingsScreen} />
-      <Stack.Screen name="IncidentHistory" component={IncidentHistoryScreen} />
-      <Stack.Screen name="MedicalID" component={MedicalIDScreen} />
-      <Stack.Screen name="LoneWorker" component={LoneWorkerScreen} />
-      <Stack.Screen name="TaskChecklist" component={TaskChecklistScreen} />
-      <Stack.Screen name="ShiftMode" component={ShiftModeScreen} />
-      <Stack.Screen name="EmergencyActive" component={EmergencyActiveScreen} />
-      {/* Auth & Responder screens */}
       <Stack.Screen name="Login" component={LoginScreen} />
-      <Stack.Screen name="SignUp" component={SignUpScreen} />
-      <Stack.Screen name="ResponderDashboard" component={ResponderDashboardScreen} />
-      <Stack.Screen name="CommanderDashboard" component={CommanderDashboardScreen} />
-      <Stack.Screen
-        name="IncomingAlert"
-        component={IncomingAlertScreen}
-        options={{ animation: 'fade' }}
-      />
-      <Stack.Screen name="IncidentCloseout" component={IncidentCloseoutScreen} />
+      <Stack.Screen name="PhoneAuth" component={PhoneAuthScreen} />
+      <Stack.Screen name="InviteAccept" component={InviteAcceptScreen} />
+      <Stack.Screen name="Home" component={HomeScreen} />
+      <Stack.Screen name="Location" component={LocationScreen} />
+      <Stack.Screen name="Calendar" component={CalendarScreen} />
+      <Stack.Screen name="MyPeople" component={MyPeopleScreen} />
+      <Stack.Screen name="Resources" component={ResourcesScreen} />
+      <Stack.Screen name="ActivityHistory" component={ActivityHistoryScreen} />
+      <Stack.Screen name="SafeWellbeing" component={SafeWellbeingScreen} />
+      <Stack.Screen name="Settings" component={SettingsScreen} />
+      <Stack.Screen name="RoutineSetup" component={RoutineSetupScreen} />
+      <Stack.Screen name="Dar1" component={Dar1Screen} />
+      <Stack.Screen name="Timeline" component={TimelineScreen} />
+      <Stack.Screen name="MessagingInbox" component={MessagingInboxScreen} />
+      <Stack.Screen name="GroupChat" component={GroupChatScreen} />
+      <Stack.Screen name="DirectChat" component={DirectChatScreen} />
+      <Stack.Screen name="CircleInvite" component={CircleInviteScreen} />
     </Stack.Navigator>
   );
 }
 
+function navigateFromNotificationData(data?: Record<string, any>) {
+  if (!navigationRef.isReady()) return;
+  const type = (data?.type as string | undefined)?.toLowerCase() ?? '';
+  if (type === 'task_reminder' || type === 'routine_missed') {
+    navigationRef.navigate('Calendar');
+  } else if (type === 'wellbeing_update' || type === 'score_update') {
+    navigationRef.navigate('SafeWellbeing');
+  } else if (type === 'geofence_breach' || type === 'geofence_re_entry') {
+    navigationRef.navigate('Location');
+  } else if (
+    type === 'sos_alert' || type === 'sos_triggered' ||
+    type === 'emergency' || type === 'incident' || type === 'incident_triggered'
+  ) {
+    navigationRef.navigate('Home');
+  } else if (
+    type === 'chat_message' || type === 'new_message' ||
+    type === 'direct_message' || type === 'group_message' || type === 'message.new'
+  ) {
+    navigationRef.navigate('MessagingInbox');
+  }
+}
+
 export default function App() {
   useEffect(() => {
-    const handleUrl = ({ url }: { url: string }) => {
-      if (url === 'mantle://checkin') {
-        DeviceEventEmitter.emit('widget:checkin');
+    // Clear badge count whenever the app comes to foreground
+    notifee.setBadgeCount(0);
+
+    // Local notification taps (Notifee-scheduled)
+    const unsubNotifee = notifee.onForegroundEvent(({ type, detail }) => {
+      if (type === EventType.PRESS) {
+        navigateFromNotificationData(detail.notification?.data as Record<string, any>);
       }
-    };
-
-    // App already open — handle incoming URL
-    const subscription = Linking.addEventListener('url', handleUrl);
-
-    // App launched cold from the widget link
-    Linking.getInitialURL().then(url => {
-      if (url) handleUrl({ url });
     });
 
-    return () => subscription.remove();
+
+    // FCM foreground handler — displays the notification via Notifee and routes taps
+    const unsubFCM = messaging().onMessage(handleFCMMessage);
+
+    // Re-register with backend whenever Firebase issues a new push token
+    const unsubTokenRefresh = messaging().onTokenRefresh(newToken => {
+      registerDevice(newToken).catch(() => {});
+    });
+
+    // Cold-start: app opened by tapping a Notifee local notification
+    notifee.getInitialNotification().then(n => {
+      if (n?.notification?.data) {
+        navigateFromNotificationData(n.notification.data as Record<string, any>);
+      }
+    });
+
+    // Background-tap: app was backgrounded (not killed), user tapped the notification —
+    // index.js stashed the data; consume it here once the React tree is ready.
+    const pending = consumePendingNotificationData();
+    if (pending) navigateFromNotificationData(pending);
+
+    // Cold-start: app opened by tapping an FCM push notification
+    messaging().getInitialNotification().then(msg => {
+      if (msg?.data) {
+        navigateFromNotificationData(msg.data as Record<string, any>);
+      }
+    });
+
+    return () => {
+      unsubNotifee();
+      unsubFCM();
+      unsubTokenRefresh();
+    };
   }, []);
 
   return (
-    <SafeAreaProvider>
-      <ThemeProvider>
-        <AuthProvider>
-          <NavigationContainer
-            ref={navigationRef}
-            onReady={() => {
-              routeNameRef.current =
-                navigationRef.getCurrentRoute()?.name;
-            }}
-            onStateChange={() => {
-              const previousRouteName = routeNameRef.current;
-              const currentRouteName = navigationRef.getCurrentRoute()?.name;
-              if (currentRouteName && currentRouteName !== previousRouteName) {
-                logScreenView(currentRouteName);
-              }
-              routeNameRef.current = currentRouteName;
-            }}>
-            <AppNavigator />
-          </NavigationContainer>
-        </AuthProvider>
-      </ThemeProvider>
-    </SafeAreaProvider>
+    <PostHogProvider client={posthog} autocapture={{ captureScreens: false }}>
+      <SafeAreaProvider>
+        <ThemeProvider>
+          <AuthProvider>
+            <AppModeProvider>
+              <RoutineProvider>
+                <NavigationContainer
+                  ref={navigationRef}
+                  onReady={() => {
+                    routeNameRef.current = navigationRef.getCurrentRoute()?.name;
+                  }}
+                  onStateChange={() => {
+                    const previousRouteName = routeNameRef.current;
+                    const currentRouteName = navigationRef.getCurrentRoute()?.name;
+                    if (currentRouteName && currentRouteName !== previousRouteName) {
+                      logScreenView(currentRouteName);
+                    }
+                    routeNameRef.current = currentRouteName;
+                  }}>
+                  <AppNavigator />
+                </NavigationContainer>
+              </RoutineProvider>
+            </AppModeProvider>
+          </AuthProvider>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    </PostHogProvider>
   );
 }
-

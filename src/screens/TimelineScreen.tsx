@@ -29,7 +29,7 @@ import RNFS from 'react-native-fs';
 import { uploadAudio, uploadPhoto, uploadVideo } from '../utils/mediaApi';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
-import { updateIncidentStatus, addTimelineEntry, addAIMessage, fetchTimeline, fetchIncidentDetail, workerCloseIncident } from '../utils/incidentApi';
+import { updateIncidentStatus, addTimelineEntry, addAIMessage, fetchIncidentDetail, workerCloseIncident } from '../utils/incidentApi';
 import { classifyIncident } from '../utils/sosApi';
 import {
     generateSuggestedReplies,
@@ -39,11 +39,12 @@ import {
     type ConversationMessage,
     type IncidentContext,
 } from '../utils/claudeService';
-import { useIncidentWebSocket } from '../utils/useIncidentWebSocket';
+import { useIncidentWebSocket, mapRawMessage } from '../utils/useIncidentWebSocket';
+import { useIncidentThread } from '../utils/useIncidentThread';
 import { startTranscriptSession, sendChunk, finalizeTranscriptSession } from '../utils/transcriptApi';
 import type { TranscriptSession } from '../types';
-import Geolocation from '@react-native-community/geolocation';
 import Config from 'react-native-config';
+import { useLocation } from '../utils/useLocation';
 import Voice from '@react-native-voice/voice';
 import { safeVoiceStart, safeVoiceStop } from '../utils/voiceMutex';
 import ResponderMessageBubble from '../components/ResponderMessageBubble';
@@ -86,7 +87,6 @@ type RootStackParamList = {
     };
     Settings: undefined;
     IncidentHistory: undefined;
-    LoneWorker: undefined;
     MedicalID: undefined;
     Login: undefined;
     ResponderDashboard: undefined;
@@ -99,6 +99,12 @@ type RootStackParamList = {
 type Props = NativeStackScreenProps<RootStackParamList, 'Timeline'>;
 
 // ── Helpers ──────────────────────────────────────────────
+
+// Voice transcription still runs in the background (feeds AI suggested replies/category
+// detection and is sent to responders), but we don't surface the transcript text in the
+// UI — seeing their own words transcribed live made people worry their conversation was
+// being recorded/stored. Flip this back on if/when we want to re-expose it.
+const SHOW_VOICE_TRANSCRIPT_UI = false;
 
 const RESPONSE_STEPS = ['Alerted', 'Monitoring', 'Dispatched', 'Arrived'];
 const RESPONSE_STEP_COUNT = 4; // Alerted, Monitoring, Dispatched, Arrived
@@ -155,7 +161,6 @@ export default function TimelineScreen({ route, navigation }: Props) {
     const { colors } = useTheme();
     const styles = useMemo(() => makeStyles(colors), [colors]);
     const isResponder = authState.isAuthenticated && authState.role === 'RESPONDER';
-    const isLoneWorker = authState.role === 'LONE_WORKER' || authState.role === 'INITIATOR';
 
     const [showIntakeMenu, setShowIntakeMenu] = useState(false);
     const [intakeSelectionMade, setIntakeSelectionMade] = useState(initialTimeline.length > 0 || triggerSource !== 'immediate');
@@ -326,8 +331,8 @@ export default function TimelineScreen({ route, navigation }: Props) {
             setIsLoadingReplies(true);
             const transcript = liveTranscriptRef.current;
             const [replies, context] = await Promise.all([
-                generateSuggestedReplies(msgs, currentCategory, isResponder, transcript),
-                extractIncidentContext(msgs, currentCategory, transcript),
+                generateSuggestedReplies(msgs, currentCategory, isResponder, transcript, incidentId),
+                extractIncidentContext(msgs, currentCategory, transcript, incidentId),
             ]);
             setSuggestedReplies(replies);
             if (context) setAiContext(context);
@@ -384,7 +389,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
     const timelineScrollRef = useRef<ScrollView>(null);
     const onWsMessage = useCallback((entry: TimelineEntry) => {
         const isAiEntry = entry.type === 'AI_ACTION' || entry.type === 'AI_ADVICE'
-            || entry.sender === 'MANTLE AI';
+            || entry.sender === 'dar1';
         if (awaitingCategoryRef.current && isAiEntry) return;
 
         setTimeline(prev => {
@@ -415,7 +420,6 @@ export default function TimelineScreen({ route, navigation }: Props) {
     }, [authState.role, navigation]);
 
     const latestLocationRef = useRef<{ lat: number; lng: number; accuracy: number | undefined } | null>(null);
-    const sessionIdRef = useRef<string | null>(null);
 
     const { send: wsSend, responseStep } = useIncidentWebSocket({
         incidentId,
@@ -423,66 +427,32 @@ export default function TimelineScreen({ route, navigation }: Props) {
         onResolved: onWsResolved,
         latestLocation: latestLocationRef,
     });
-    const [isRefreshing, setIsRefreshing] = useState(false);
     const [incidentLocation, setIncidentLocation] = useState<{ latitude: number; longitude: number; address?: string } | null>(null);
     const [gpsAddress, setGpsAddress] = useState<string | null>(locationOverride ?? null);
     const gpsAddressFetchedRef = useRef(locationOverride != null);
     // Set when the backend has no stored location — the GPS watcher will fill it in on first fix
     const needsGpsFallbackRef = useRef(false);
 
-    const handleRefresh = useCallback(async () => {
-        if (!incidentId || !isBackendId(incidentId) || isRefreshing) return;
-        setIsRefreshing(true);
-        console.log('[Timeline] Manually refreshing messages...');
-        try {
-            const past = await fetchTimeline(incidentId, isResponder);
-            if (past && past.length > 0) {
-                setTimeline(past);
-            }
-        } catch (e) {
-            console.warn('[Timeline] Refresh failed:', e);
-        } finally {
-            setIsRefreshing(false);
-        }
-    }, [incidentId, isRefreshing]);
+    // Shared hook: REST fetch on mount + 5s fallback poll + WS for messages
+    const { messages: threadMessages } = useIncidentThread(incidentId, { readOnly: false });
 
-    // Load past messages on mount
+    // Merge backend messages into timeline as they arrive (initial load + poll updates)
     useEffect(() => {
-        if (!incidentId || !isBackendId(incidentId)) return;
-        const loadPast = async () => {
-            try {
-                const past = await fetchTimeline(incidentId, isResponder);
-                if (past && past.length > 0) {
-                    setTimeline(prev => {
-                        // Filter out backend AI entries while awaiting category selection
-                        const filtered = awaitingCategoryRef.current
-                            ? past.filter(p => p.type !== 'AI_ACTION' && p.type !== 'AI_ADVICE'
-                                && p.sender !== 'MANTLE AI' && !p.sender?.includes('AI'))
-                            : past;
-                        const newEntries = [...prev];
-                        let changed = false;
-                        for (const p of filtered) {
-                            if (!newEntries.some(e => e.id === p.id || (!isBackendId(e.id) && e.content === p.content && e.type === p.type))) {
-                                newEntries.push(p);
-                                changed = true;
-                            }
-                        }
-                        if (changed) {
-                            const finalEntries = [...filtered];
-                            for (const existing of prev) {
-                                if (!finalEntries.some(e => e.id === existing.id || (!isBackendId(existing.id) && e.content === existing.content && e.type === existing.type))) {
-                                    finalEntries.push(existing);
-                                }
-                            }
-                            return finalEntries;
-                        }
-                        return prev;
-                    });
+        if (!threadMessages.length) return;
+        setTimeline(prev => {
+            const merged = [...prev];
+            let changed = false;
+            for (const raw of threadMessages) {
+                const entry = mapRawMessage(raw);
+                if (awaitingCategoryRef.current && (entry.type === 'AI_ACTION' || entry.type === 'AI_ADVICE' || entry.sender === 'dar1')) continue;
+                if (!merged.some(e => e.id === raw.id || (!isBackendId(e.id) && e.content === entry.content && e.type === entry.type))) {
+                    merged.push(entry);
+                    changed = true;
                 }
-            } catch (e) { console.warn('Failed to load past messages', e); }
-        };
-        loadPast();
-    }, [incidentId]);
+            }
+            return changed ? merged : prev;
+        });
+    }, [threadMessages]);
 
     // Fetch incident details to get location
     useEffect(() => {
@@ -516,9 +486,11 @@ export default function TimelineScreen({ route, navigation }: Props) {
                                 const label = data.results[0].formatted_address
                                     .split(',').slice(0, 2).join(',').trim();
                                 if (label) setGpsAddress(label);
+                            } else {
+                                console.warn('[Timeline] Reverse geocode (stored location) non-OK status:', data.status, data.error_message);
                             }
                         })
-                        .catch(() => { });
+                        .catch((e) => console.warn('[Timeline] Reverse geocode (stored location) failed:', e));
                 }
             } else if (latestLocationRef.current) {
                 // GPS already has a fix — use it immediately.
@@ -530,43 +502,35 @@ export default function TimelineScreen({ route, navigation }: Props) {
                 console.log('[Timeline] Incident has no stored location, waiting for first GPS fix');
                 needsGpsFallbackRef.current = true;
             }
-        }).catch(() => { });
+        }).catch((e) => console.warn('[Timeline] fetchIncidentDetail failed:', e));
     }, [incidentId]);
 
-    useEffect(() => {
-        const watchId = Geolocation.watchPosition(
-            async (position) => {
-                const { latitude, longitude } = position.coords;
-                latestLocationRef.current = { lat: latitude, lng: longitude, accuracy: position.coords.accuracy };
-                wsSend({ type: 'location', lat: latitude, lng: longitude, accuracy_m: position.coords.accuracy });
-                // Fill in incident location if the backend had no stored location and GPS just got its first fix
-                if (needsGpsFallbackRef.current) {
-                    needsGpsFallbackRef.current = false;
-                    console.log('[Timeline] GPS fallback: setting incident location from first fix:', latitude, longitude);
-                    setIncidentLocation({ latitude, longitude });
+    useLocation(async (c) => {
+        latestLocationRef.current = { lat: c.latitude, lng: c.longitude, accuracy: c.accuracy };
+        wsSend({ type: 'location', lat: c.latitude, lng: c.longitude, accuracy_m: c.accuracy });
+        if (needsGpsFallbackRef.current) {
+            needsGpsFallbackRef.current = false;
+            setIncidentLocation({ latitude: c.latitude, longitude: c.longitude });
+        }
+        if (!gpsAddressFetchedRef.current && (!incidentLocation || !incidentLocation.address)) {
+            gpsAddressFetchedRef.current = true;
+            try {
+                const res = await fetch(
+                    `https://maps.googleapis.com/maps/api/geocode/json?latlng=${c.latitude},${c.longitude}&key=${Config.GOOGLE_MAPS_API_KEY}`
+                );
+                const data = await res.json();
+                if (data.status === 'OK' && data.results?.length > 0) {
+                    const label = data.results[0].formatted_address.split(',').slice(0, 2).join(',').trim();
+                    if (label) setGpsAddress(label);
+                } else {
+                    console.warn('[Timeline] Reverse geocode (live GPS) non-OK status:', data.status, data.error_message);
                 }
-                const sid = sessionIdRef.current || await getActiveSessionId();
-                if (sid) postTelemetry(sid, 'location', { lat: latitude, lng: longitude });
-                // Reverse geocode once to show a partial address on the map button
-                if (!gpsAddressFetchedRef.current && (!incidentLocation || !incidentLocation.address)) {
-                    gpsAddressFetchedRef.current = true;
-                    try {
-                        const res = await fetch(
-                            `https://maps.googleapis.com/maps/api/geocode/json?latlng=${latitude},${longitude}&key=${Config.GOOGLE_MAPS_API_KEY}`
-                        );
-                        const data = await res.json();
-                        if (data.status === 'OK' && data.results?.length > 0) {
-                            const label = data.results[0].formatted_address.split(',').slice(0, 2).join(',').trim();
-                            if (label) setGpsAddress(label);
-                        }
-                    } catch { /* silently ignore — button falls back to 'View Map' */ }
-                }
-            },
-            (error) => console.log('[Location] Error:', error.message),
-            { enableHighAccuracy: true, distanceFilter: 10, interval: 5000, fastestInterval: 2000 }
-        );
-        return () => Geolocation.clearWatch(watchId);
-    }, []);
+            } catch (e) {
+                // non-fatal — button falls back to 'View Map'
+                console.warn('[Timeline] Reverse geocode (live GPS) failed:', e);
+            }
+        }
+    });
 
     // WebSocket is managed by useIncidentWebSocket hook above
 
@@ -732,7 +696,8 @@ export default function TimelineScreen({ route, navigation }: Props) {
                         setTimeline(prev => [...prev, questionEntry]);
                         addAIMessage(incidentId, followUp.question, 'ai_advice').catch(() => {});
                         setSuggestedReplies(followUp.replies);
-                    } catch {
+                    } catch (e) {
+                        console.warn('[Timeline] AI auto-classification failed, falling back to manual selection:', e);
                         showSelectionPrompt();
                     } finally {
                         if (!cancelled) setAiThinking(false);
@@ -769,7 +734,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
             }
         };
 
-        run().catch(() => {});
+        run().catch((e) => console.error('[Timeline] AI intake flow failed:', e));
         return () => { cancelled = true; };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [category, initialTimeline]);
@@ -827,7 +792,8 @@ export default function TimelineScreen({ route, navigation }: Props) {
             setTimeline(prev => [...prev, questionEntry]);
             addAIMessage(incidentId, followUp.question, 'ai_advice').catch(() => { });
             setSuggestedReplies(followUp.replies);
-        } catch {
+        } catch (e) {
+            console.warn('[Timeline] generateCategoryFollowUp failed, using default replies:', e);
             setSuggestedReplies(isResponder
                 ? ['Help is on the way', 'ETA 5 minutes', 'Are you safe?']
                 : ["I'm safe", 'Need more help', 'Call 911']);
@@ -1051,7 +1017,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                             <Icon name="arrow-back-ios" size={20} color={colors.isDark ? '#f8fafc' : '#1e293b'} style={{ margin: 4 }} />
                         </TouchableOpacity>
                         <View style={styles.headerRow1Center}>
-                            <Text style={styles.statusLiveLabel}>EMERGENCY STATUS</Text>
+                            <Text style={styles.statusLiveLabel}>SOS Incident Resolution Workflow</Text>
                             <View style={styles.statusDotRow}>
                                 <View style={[styles.statusLiveDot, { backgroundColor: isResponder ? '#f59e0b' : '#ef4444' }]} />
                                 <Text style={[styles.statusLiveValue, { color: isResponder ? '#f59e0b' : '#f87171' }]}>
@@ -1065,7 +1031,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                     </View>
 
                     {/* Row 2: Incident Number */}
-                    <Text style={styles.incidentId}>#{incidentNumber}</Text>
+                    {/* <Text style={styles.incidentId}>#{incidentNumber}</Text> */}
 
                     {/* Row 3: Map action */}
                     <TouchableOpacity
@@ -1205,7 +1171,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                                             Voice Note{entry.audioDuration && entry.audioDuration !== '—' ? ` • ${entry.audioDuration}s` : ''}
                                         </Text>
                                         <Text style={styles.timestamp}>{entry.timestamp}</Text>
-                                        {entry.transcription && (
+                                        {SHOW_VOICE_TRANSCRIPT_UI && entry.transcription && (
                                             <View style={styles.transcriptionBlock}>
                                                 <Icon name="subtitles" size={11} color="#64748b" />
                                                 <Text style={styles.transcriptionText}>{entry.transcription}</Text>
@@ -1223,7 +1189,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                             )}
 
                             {/* ── Audio Transcript (finalized session) ── */}
-                            {entry.type === 'AUDIO_TRANSCRIPT' && (
+                            {SHOW_VOICE_TRANSCRIPT_UI && entry.type === 'AUDIO_TRANSCRIPT' && (
                                 <View style={styles.ownMessageRow}>
                                     <View style={styles.ownBubble}>
                                         <View style={styles.liveTranscriptHeader}>
@@ -1243,7 +1209,7 @@ export default function TimelineScreen({ route, navigation }: Props) {
                 })}
 
                 {/* ── Live transcript ── */}
-                {liveTranscript.trim().length > 0 && (
+                {SHOW_VOICE_TRANSCRIPT_UI && liveTranscript.trim().length > 0 && (
                     <View style={[styles.ownMessageRow, { marginBottom: 14 }]}>
                         <TouchableOpacity
                             style={[styles.ownBubble, styles.liveTranscriptBubble]}

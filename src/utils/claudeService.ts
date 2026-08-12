@@ -7,12 +7,42 @@ import type { IncidentCategory } from '../types';
 import RNFS from 'react-native-fs';
 import { apiRequest } from './apiClient';
 
+// ── In-memory cache for per-incident one-time LLM calls ──────────────────────
+// Keyed by `${cacheKey}:${incidentId}`. Cleared when the app restarts (intentional
+// — stale incident data from a previous session shouldn't carry over).
+const _incidentCache = new Map<string, unknown>();
+
+function _cacheGet<T>(key: string): T | undefined {
+    return _incidentCache.get(key) as T | undefined;
+}
+
+function _cacheSet<T>(key: string, value: T): void {
+    _incidentCache.set(key, value);
+}
+
+// ── Client-side rate limiter for high-frequency calls ────────────────────────
+// Tracks the last call time per function. Guards against rapid-fire calls from
+// screen remounts or reconnects — the debounce in TimelineScreen only covers
+// normal typing; this covers structural churn.
+const _lastCallAt: Record<string, number> = {};
+
+function _isThrottled(key: string, intervalMs: number): boolean {
+    const now = Date.now();
+    if (now - (_lastCallAt[key] ?? 0) < intervalMs) return true;
+    _lastCallAt[key] = now;
+    return false;
+}
+
 async function callClaude(prompt: string, _maxTokens = 512): Promise<string> {
     const response = await apiRequest<{ text: string }>('/ai/prompt', {
         method: 'POST',
         body: { prompt },
     });
-    return (response as any)?.text ?? '';
+    const r = response as any;
+    console.log('[Claude] raw API response:', JSON.stringify(r));
+    // Handle multiple possible response shapes from the backend
+    const text = r?.text ?? r?.content ?? r?.response ?? r?.message ?? r?.result ?? '';
+    return typeof text === 'string' ? text : JSON.stringify(text);
 }
 
 export type GeminiResponse = {
@@ -102,8 +132,13 @@ Respond ONLY with valid JSON in this exact format (no markdown, no extra text):
  */
 export async function generateTimelineAdvice(
     category: IncidentCategory,
-    description: string
+    description: string,
+    incidentId?: string,
 ): Promise<string[]> {
+    const cacheKey = `timelineAdvice:${incidentId ?? `${category}:${description}`}`;
+    const cached = _cacheGet<string[]>(cacheKey);
+    if (cached) return cached;
+
     try {
         const prompt = `You are an emergency response AI advisor. An incident has been reported:
 
@@ -122,7 +157,9 @@ Respond ONLY with valid JSON (no markdown, no extra text):
         if (!jsonMatch) throw new Error('No JSON in advice response');
 
         const parsed = JSON.parse(jsonMatch[0]);
-        return parsed.advice ?? [];
+        const result = parsed.advice ?? [];
+        _cacheSet(cacheKey, result);
+        return result;
     } catch (error) {
         console.error('[Claude] generateTimelineAdvice failed:', error);
         return [];
@@ -134,8 +171,13 @@ Respond ONLY with valid JSON (no markdown, no extra text):
  */
 export async function generateActionItems(
     category: IncidentCategory,
-    description: string
+    description: string,
+    incidentId?: string,
 ): Promise<string[]> {
+    const cacheKey = `actionItems:${incidentId ?? `${category}:${description}`}`;
+    const cached = _cacheGet<string[]>(cacheKey);
+    if (cached) return cached;
+
     try {
         const prompt = `You are an AI emergency dispatch system. Based on this incident:
 
@@ -155,7 +197,9 @@ Respond ONLY with valid JSON (no markdown, no extra text):
         if (!jsonMatch) throw new Error('No JSON in actions response');
 
         const parsed = JSON.parse(jsonMatch[0]);
-        return parsed.actions ?? [];
+        const result = parsed.actions ?? [];
+        _cacheSet(cacheKey, result);
+        return result;
     } catch (error) {
         console.error('[Claude] generateActionItems failed:', error);
         return [];
@@ -202,21 +246,29 @@ export interface ConversationMessage {
 
 /**
  * Generate 3 suggested replies based on the last few messages in the timeline.
+ * Throttled to at most once per 8 seconds per incident to prevent per-message
+ * API storms during active conversations.
  */
 export async function generateSuggestedReplies(
     messages: ConversationMessage[],
     category: IncidentCategory,
     isResponder: boolean,
     liveTranscript?: string,
+    incidentId?: string,
 ): Promise<string[]> {
+    const throttleKey = `suggestedReplies:${incidentId ?? 'global'}`;
+    const cacheKey = `suggestedRepliesResult:${incidentId ?? 'global'}`;
     const FALLBACKS = isResponder
         ? ['Help is on the way', 'ETA 5 minutes', 'Are you safe?']
         : ["I'm safe", 'Need more help', 'Call 911'];
 
+    if (_isThrottled(throttleKey, 8_000)) {
+        return _cacheGet<string[]>(cacheKey) ?? FALLBACKS;
+    }
+
     if (messages.length === 0) return FALLBACKS;
 
     try {
-
         const role = isResponder ? 'emergency responder' : 'person in the emergency';
         const recentChat = messages.slice(-6).map(m => `${m.sender}: ${m.content}`).join('\n');
         const transcriptSection = liveTranscript?.trim()
@@ -239,12 +291,14 @@ Respond ONLY with valid JSON (no markdown, no extra text):
         if (!jsonMatch) throw new Error('No JSON in replies response');
 
         const data = JSON.parse(jsonMatch[0]);
-        return Array.isArray(data.replies) && data.replies.length >= 3
+        const result = Array.isArray(data.replies) && data.replies.length >= 3
             ? data.replies.slice(0, 3)
             : FALLBACKS;
+        _cacheSet(cacheKey, result);
+        return result;
     } catch (e) {
         console.error('[Claude] generateSuggestedReplies failed:', e);
-        return FALLBACKS;
+        return _cacheGet<string[]>(cacheKey) ?? FALLBACKS;
     }
 }
 
@@ -255,13 +309,18 @@ export interface IncidentContext {
 
 /**
  * Extract a live context summary from the conversation so far.
+ * Throttled to at most once per 15 seconds per incident — context doesn't
+ * change meaningfully faster than that.
  */
 export async function extractIncidentContext(
     messages: ConversationMessage[],
     category: IncidentCategory,
     liveTranscript?: string,
+    incidentId?: string,
 ): Promise<IncidentContext | null> {
     if (messages.length < 2) return null;
+    const throttleKey = `extractContext:${incidentId ?? 'global'}`;
+    if (_isThrottled(throttleKey, 15_000)) return null;
 
     try {
         const recent = messages.slice(-10).map(m => `${m.sender}: ${m.content}`).join('\n');
@@ -330,10 +389,14 @@ export interface CategoryFollowUp {
 /**
  * After a category is confirmed, generate the first SOP-driven triage question
  * and 3 quick-reply options the user can tap.
+ * Result is cached in memory — the same category always produces the same
+ * question, so subsequent calls (screen remounts, reconnects) return instantly.
  */
 export async function generateCategoryFollowUp(
     category: 'MEDICAL' | 'FIRE' | 'SECURITY',
 ): Promise<CategoryFollowUp> {
+    const cached = _cacheGet<CategoryFollowUp>(`followUp:${category}`);
+    if (cached) return cached;
     const FALLBACKS: Record<string, CategoryFollowUp> = {
         MEDICAL: { question: 'Is the person conscious and breathing?', replies: ['Yes, conscious', 'Not breathing', 'Unconscious but breathing'] },
         FIRE: { question: 'Has everyone evacuated the area?', replies: ['Area is clear', 'People still inside', 'Evacuation in progress'] },
@@ -361,11 +424,15 @@ Respond ONLY with valid JSON (no markdown, no extra text):
 
         const data = JSON.parse(jsonMatch[0]);
         if (data.question && Array.isArray(data.replies) && data.replies.length >= 3) {
-            return { question: data.question, replies: data.replies.slice(0, 3) };
+            const result = { question: data.question, replies: data.replies.slice(0, 3) };
+            _cacheSet(`followUp:${category}`, result);
+            return result;
         }
+        _cacheSet(`followUp:${category}`, FALLBACKS[category]);
         return FALLBACKS[category];
     } catch (e) {
         console.error('[Claude] generateCategoryFollowUp failed:', e);
+        _cacheSet(`followUp:${category}`, FALLBACKS[category]);
         return FALLBACKS[category];
     }
 }

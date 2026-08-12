@@ -1,10 +1,42 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import Config from 'react-native-config';
 
 // ── Configuration ───────────────────────────────────────
 
-// Determine base URL based on environment
-// For Android emulator, use 10.0.2.2. For iOS simulator, use localhost.
-export const API_BASE_URL = 'https://mantle-backend.onrender.com/api/v1';
+export const API_BASE_URL: string =
+    Config.API_BASE_URL || 'https://api.dar1.ai/api/v1';
+    //'https://mantle-backend.onrender.com/api/v1';
+
+// The health check lives at the API root, not under /api/v1 or any resource path.
+export const HEALTH_URL: string = API_BASE_URL.replace(/\/api\/v1\/?$/, '') + '/health';
+
+// ── Default Headers ─────────────────────────────────────
+// Identify this client to the backend on every request. Installed as a
+// global fetch wrapper (rather than added to individual call sites) so it
+// also covers the ~15 raw fetch() calls outside this file — authService,
+// mediaApi, sosApi, transcriptApi, walletApi, twilioVoice, capabilitiesApi —
+// without having to touch each one or risk missing a future call site.
+// Scoped to the API's origin so third-party requests (e.g. Google Maps
+// geocoding) never get these headers.
+const CLIENT_APP = 'dar1-family';
+const CLIENT_VERSION = 'v23';
+const API_ORIGIN = new URL(API_BASE_URL).origin;
+
+const nativeFetch = (globalThis as any).fetch;
+(globalThis as any).fetch = (input: any, init: any = {}) => {
+    const url = typeof input === 'string' ? input : input?.url ?? String(input);
+    if (url.startsWith(API_ORIGIN)) {
+        init = {
+            ...init,
+            headers: {
+                'X-Client-App': CLIENT_APP,
+                'X-Client-Version': CLIENT_VERSION,
+                ...init.headers,
+            },
+        };
+    }
+    return nativeFetch(input, init);
+};
 
 const TOKEN_KEY = '@mantle_access_token';
 const REFRESH_KEY = '@mantle_refresh_token';
@@ -33,6 +65,14 @@ export async function getAccessToken(): Promise<string | null> {
     return accessToken;
 }
 
+export function getCachedToken(): string | null {
+    return accessToken;
+}
+
+export async function getRefreshToken(): Promise<string | null> {
+    return AsyncStorage.getItem(REFRESH_KEY);
+}
+
 export async function clearTokens(): Promise<void> {
     accessToken = null;
     _isAuthenticated = false;
@@ -51,12 +91,12 @@ async function checkConnectivity(): Promise<boolean> {
     try {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 3000);
-        await fetch(`${API_BASE_URL}/auth/health`, { signal: controller.signal });
+        await fetch(HEALTH_URL, { signal: controller.signal });
         clearTimeout(timeout);
         isOnline = true;
         return true;
-    } catch {
-        console.log("Network error");
+    } catch (e) {
+        console.log("Network error", e);
         isOnline = false;
         return false;
     }
@@ -89,6 +129,7 @@ interface RequestOptions {
     requiresAuth?: boolean;
     timeout?: number;
     _retried?: boolean;
+    suppressSessionExpiry?: boolean;
 }
 
 export async function apiRequest<T>(
@@ -102,6 +143,7 @@ export async function apiRequest<T>(
         requiresAuth = true,
         timeout = 10000,
         _retried = false,
+        suppressSessionExpiry = false,
     } = options;
 
     const url = `${API_BASE_URL}${endpoint}`;
@@ -163,16 +205,24 @@ export async function apiRequest<T>(
                 if (refreshed) {
                     return apiRequest<T>(endpoint, { ...options, _retried: true });
                 }
+                // Refresh itself failed (not just an expired access token) — caller
+                // asked us not to force a logout/session-expired redirect for this
+                // request, so surface a plain 401 instead.
+                if (suppressSessionExpiry) {
+                    throw new ApiError('Unauthorized', 401);
+                }
                 await clearTokens();
-                _onSessionExpired?.();
+                if (!_loginInProgress) _onSessionExpired?.();
                 throw new ApiError('Session expired. Please login again.', 401);
             }
 
-            // Handle 403 — forbidden, force sign-out regardless of screen
+            // Handle 403 — authenticated but not authorized (do NOT clear tokens or redirect)
             if (response.status === 403) {
-                await clearTokens();
-                _onSessionExpired?.();
-                throw new ApiError('Access denied. Please sign in again.', 403);
+                const detail = typeof data?.detail === 'string' ? data.detail : '';
+                if (detail.toLowerCase().includes('trial') || detail.toLowerCase().includes('subscription')) {
+                    _onSubscriptionExpired?.(detail);
+                }
+                throw new ApiError(detail || 'Access denied', 403);
             }
 
             const rawError = data?.error ?? data?.detail;
@@ -204,14 +254,23 @@ export async function apiRequest<T>(
     }
 }
 
-// ── Session Expiry Callback ─────────────────────────────
+// ── Session / Subscription Callbacks ───────────────────
 
-// AuthContext registers this so apiClient can trigger a forced logout
-// when a token is invalid and refresh fails.
 let _onSessionExpired: (() => void) | null = null;
+let _onSubscriptionExpired: ((message: string) => void) | null = null;
+let _loginInProgress = false;
 
 export function setSessionExpiredHandler(handler: () => void): void {
     _onSessionExpired = handler;
+}
+
+export function setSubscriptionExpiredHandler(handler: (message: string) => void): void {
+    _onSubscriptionExpired = handler;
+}
+
+/** Suppress session-expired handler while a fresh login is being set up. */
+export function setLoginInProgress(inProgress: boolean): void {
+    _loginInProgress = inProgress;
 }
 
 // ── Token Refresh ───────────────────────────────────────
@@ -233,15 +292,23 @@ async function attemptTokenRefresh(): Promise<boolean> {
                 body: JSON.stringify({ refresh_token }),
             });
 
-            if (!response.ok) return false;
+            if (!response.ok) {
+                console.warn('[apiClient] Token refresh rejected by server:', response.status);
+                return false;
+            }
 
             const data = await response.json();
             if (data.access_token) {
-                await setTokens(data.access_token);
+                // Backend rotates the refresh token on every /auth/refresh and has
+                // reuse detection: replaying a consumed refresh token revokes the
+                // whole family. Persist the rotated refresh_token, or the next
+                // refresh replays the stale one and gets signed out.
+                await setTokens(data.access_token, data.refresh_token);
                 return true;
             }
             return false;
-        } catch {
+        } catch (e) {
+            console.error('[apiClient] Token refresh failed:', e);
             return false;
         } finally {
             _refreshPromise = null;
@@ -265,6 +332,9 @@ export const api = {
 
     put: <T>(endpoint: string, body: unknown) =>
         apiRequest<T>(endpoint, { method: 'PUT', body }),
+
+    putSafe: <T>(endpoint: string, body: unknown) =>
+        apiRequest<T>(endpoint, { method: 'PUT', body, suppressSessionExpiry: true }),
 
     delete: <T>(endpoint: string) =>
         apiRequest<T>(endpoint, { method: 'DELETE' }),

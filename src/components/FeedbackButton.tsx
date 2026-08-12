@@ -106,6 +106,7 @@ export default function FeedbackButton({
             setScreenshot(null);
             Alert.alert('Thank you!', 'Your feedback has been received.');
         } catch (err) {
+            console.error('[FeedbackButton] handleSubmit failed:', err);
             Alert.alert('Failed to send', 'Please check your connection and try again.');
         } finally {
             setSubmitting(false);

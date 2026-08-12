@@ -64,16 +64,21 @@ function extractDelta(
 // ── 1. Start a session ──────────────────────────────────
 
 export async function startTranscriptSession(incidentId: string): Promise<string> {
-    logger.info(`[Transcript] Starting session for incident ${incidentId}`);
-    const data = await apiRequest<{ session_id: string }>(
-        `/incidents/${incidentId}/transcript/sessions`,
-        { method: 'POST' },
-    );
-    const res = data as any;
-    if (!res?.session_id) throw new Error('start session: missing session_id in response');
-    sessionCursor.set(res.session_id, { wordCount: 0, sample: [] });
-    logger.info(`[Transcript] Session started: ${res.session_id}`);
-    return res.session_id;
+    try {
+        logger.info(`[Transcript] Starting session for incident ${incidentId}`);
+        const data = await apiRequest<{ session_id: string }>(
+            `/incidents/${incidentId}/transcript/sessions`,
+            { method: 'POST' },
+        );
+        const res = data as any;
+        if (!res?.session_id) throw new Error('start session: missing session_id in response');
+        sessionCursor.set(res.session_id, { wordCount: 0, sample: [] });
+        logger.info(`[Transcript] Session started: ${res.session_id}`);
+        return res.session_id;
+    } catch (e) {
+        logger.error('[transcriptApi] startTranscriptSession failed:', e);
+        throw e;
+    }
 }
 
 // ── 2. Send a text chunk ────────────────────────────────
@@ -96,15 +101,20 @@ export async function sendChunk(
         return;
     }
 
-    logger.info(`[Transcript] Sending chunk #${chunkIndex} @ ${offsetMs}ms: "${delta}"`);
-    await apiRequest(
-        `/incidents/${incidentId}/transcript/sessions/${sid}/chunks`,
-        {
-            method: 'POST',
-            body: { text: delta, chunk_index: chunkIndex, offset_ms: offsetMs },
-        },
-    );
-    sessionCursor.set(sid, { wordCount: newWordCount, sample: newSample });
+    try {
+        logger.info(`[Transcript] Sending chunk #${chunkIndex} @ ${offsetMs}ms: "${delta}"`);
+        await apiRequest(
+            `/incidents/${incidentId}/transcript/sessions/${sid}/chunks`,
+            {
+                method: 'POST',
+                body: { text: delta, chunk_index: chunkIndex, offset_ms: offsetMs },
+            },
+        );
+        sessionCursor.set(sid, { wordCount: newWordCount, sample: newSample });
+    } catch (e) {
+        logger.error('[transcriptApi] sendChunk failed:', e);
+        throw e;
+    }
 }
 
 // ── 3. Send an audio clip (optional) ────────────────────
@@ -120,19 +130,24 @@ export async function sendAudioClip(
     mimeType: string,
     token: string,
 ): Promise<void> {
-    const form = new FormData();
-    form.append('chunk_index', String(chunkIndex));
-    form.append('file', { uri: audioUri, type: mimeType, name: `chunk_${chunkIndex}` } as any);
+    try {
+        const form = new FormData();
+        form.append('chunk_index', String(chunkIndex));
+        form.append('file', { uri: audioUri, type: mimeType, name: `chunk_${chunkIndex}` } as any);
 
-    const res = await fetch(
-        `${require('./apiClient').API_BASE_URL}/incidents/${incidentId}/transcript/sessions/${sid}/audio`,
-        {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${token}` },
-            body: form,
-        },
-    );
-    if (!res.ok) throw new Error(`audio upload failed: ${res.status}`);
+        const res = await fetch(
+            `${require('./apiClient').API_BASE_URL}/incidents/${incidentId}/transcript/sessions/${sid}/audio`,
+            {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${token}` },
+                body: form,
+            },
+        );
+        if (!res.ok) throw new Error(`audio upload failed: ${res.status}`);
+    } catch (e) {
+        logger.error('[transcriptApi] sendAudioClip failed:', e);
+        throw e;
+    }
 }
 
 // ── 4. Finalize ──────────────────────────────────────────
@@ -142,13 +157,18 @@ export async function finalizeTranscriptSession(
     incidentId: string,
     sid: string,
 ): Promise<{ messageId: string; content: string }> {
-    logger.info(`[Transcript] Finalizing session ${sid}`);
-    const data = await apiRequest<any>(
-        `/incidents/${incidentId}/transcript/sessions/${sid}/finalize`,
-        { method: 'POST' },
-    );
-    const res = data as any;
-    sessionCursor.delete(sid);
-    logger.info(`[Transcript] Session finalized → message ${res?.message_id}, content: "${res?.content}"`);
-    return { messageId: res?.message_id ?? '', content: res?.content ?? '' };
+    try {
+        logger.info(`[Transcript] Finalizing session ${sid}`);
+        const data = await apiRequest<any>(
+            `/incidents/${incidentId}/transcript/sessions/${sid}/finalize`,
+            { method: 'POST' },
+        );
+        const res = data as any;
+        sessionCursor.delete(sid);
+        logger.info(`[Transcript] Session finalized → message ${res?.message_id}, content: "${res?.content}"`);
+        return { messageId: res?.message_id ?? '', content: res?.content ?? '' };
+    } catch (e) {
+        logger.error('[transcriptApi] finalizeTranscriptSession failed:', e);
+        throw e;
+    }
 }

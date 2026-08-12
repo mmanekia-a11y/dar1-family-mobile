@@ -199,3 +199,114 @@ export async function loadMedicalProfile(): Promise<any | null> {
     }
 }
 
+// ── RFT Button ─────────────────────────────────────────
+
+const RFT_ENABLED_KEY = '@mantle_rft_enabled';
+const RFT_LAST_SEEN_KEY = '@mantle_rft_last_seen';
+
+/** How long a confirmed button press keeps the device "connected" (8 hours). */
+export const RFT_SESSION_MS = 8 * 60 * 60 * 1000;
+
+export async function getRFTEnabled(): Promise<boolean> {
+    try {
+        const val = await AsyncStorage.getItem(RFT_ENABLED_KEY);
+        return val === 'true';
+    } catch { return false; }
+}
+
+export async function saveRFTEnabled(enabled: boolean): Promise<void> {
+    try {
+        await AsyncStorage.setItem(RFT_ENABLED_KEY, String(enabled));
+    } catch {}
+}
+
+export async function getRFTLastSeen(): Promise<number | null> {
+    try {
+        const val = await AsyncStorage.getItem(RFT_LAST_SEEN_KEY);
+        return val ? parseInt(val, 10) : null;
+    } catch { return null; }
+}
+
+export async function saveRFTLastSeen(): Promise<void> {
+    try {
+        await AsyncStorage.setItem(RFT_LAST_SEEN_KEY, String(Date.now()));
+    } catch {}
+}
+
+export async function clearRFTLastSeen(): Promise<void> {
+    try {
+        await AsyncStorage.removeItem(RFT_LAST_SEEN_KEY);
+    } catch {}
+}
+
+// ── RFT BLE Paired Device ──────────────────────────────
+// Stores the device the user explicitly paired with so we can
+// auto-reconnect on next session.
+
+const RFT_BLE_DEVICE_KEY = '@mantle_rft_ble_device';
+
+export interface RFTPairedDevice {
+    id: string;   // CBPeripheral identifier UUID string
+    name: string;
+}
+
+export async function getRFTPairedDevice(): Promise<RFTPairedDevice | null> {
+    try {
+        const val = await AsyncStorage.getItem(RFT_BLE_DEVICE_KEY);
+        return val ? JSON.parse(val) : null;
+    } catch { return null; }
+}
+
+export async function saveRFTPairedDevice(device: RFTPairedDevice): Promise<void> {
+    try {
+        await AsyncStorage.setItem(RFT_BLE_DEVICE_KEY, JSON.stringify(device));
+    } catch {}
+}
+
+export async function clearRFTPairedDevice(): Promise<void> {
+    try {
+        await AsyncStorage.removeItem(RFT_BLE_DEVICE_KEY);
+    } catch {}
+}
+
+// ── Duress phrase (Dar1 silent safety phrase) ──────────
+
+const DURESS_PHRASE_KEY = '@mantle_duress_phrase';
+
+export async function getDuressPhrase(): Promise<string> {
+    try {
+        const val = await AsyncStorage.getItem(DURESS_PHRASE_KEY);
+        return val ?? '';
+    } catch { return ''; }
+}
+
+export async function saveDuressPhrase(phrase: string): Promise<void> {
+    try {
+        await AsyncStorage.setItem(DURESS_PHRASE_KEY, phrase.trim());
+    } catch {}
+}
+
+// ── Chat "last seen" tracking ───────────────────────────
+// There's no backend endpoint for per-conversation unread counts, so unread
+// badges are computed client-side: whenever a chat screen marks messages as
+// read, it also records the seq here, keyed by conversation id. Home/Inbox
+// then diff that against each conversation's latest message seq.
+
+const CHAT_LAST_SEEN_KEY = '@mantle_chat_last_seen_seq';
+
+export async function getChatLastSeenMap(): Promise<Record<string, number>> {
+    try {
+        const data = await AsyncStorage.getItem(CHAT_LAST_SEEN_KEY);
+        return data ? JSON.parse(data) : {};
+    } catch { return {}; }
+}
+
+export async function setChatLastSeenSeq(conversationId: string, seq: number): Promise<void> {
+    try {
+        const map = await getChatLastSeenMap();
+        if ((map[conversationId] ?? 0) >= seq) return;
+        map[conversationId] = seq;
+        await AsyncStorage.setItem(CHAT_LAST_SEEN_KEY, JSON.stringify(map));
+    } catch {}
+}
+

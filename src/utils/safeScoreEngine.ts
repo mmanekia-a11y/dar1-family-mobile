@@ -69,6 +69,7 @@ const DANGER_KEYWORDS: { phrase: string; delta: number; label: string }[] = [
     { phrase: 'call police',        delta: -22, label: 'Police requested' },
     { phrase: 'someone help',       delta: -20, label: 'Help requested' },
     { phrase: 'need help',          delta: -15, label: 'Help requested' },
+    { phrase: 'help me',            delta: -20, label: 'Help requested' },
 ];
 
 /**

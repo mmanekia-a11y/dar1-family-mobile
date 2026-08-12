@@ -5,10 +5,25 @@
       "idiom" : "universal",
       "platform" : "watchos",
       "size" : "1024x1024"
+    },
+    {
+      "idiom" : "watch",
+      "scale" : "2x",
+      "size" : "44x44",
+      "subtype" : "watch6-44mm"
+    },
+    {
+      "idiom" : "watch",
+      "scale" : "2x",
+      "size" : "50x50",
+      "subtype" : "watch6-44mm"
     }
   ],
   "info" : {
     "author" : "xcode",
     "version" : 1
+  },
+  "properties" : {
+    "pre-rendered" : true
   }
 }

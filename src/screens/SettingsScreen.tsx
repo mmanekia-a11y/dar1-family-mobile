@@ -1,673 +1,832 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useCallback, useEffect, useMemo } from 'react';
 import {
     View,
     Text,
     TouchableOpacity,
     StyleSheet,
-    ScrollView,
     StatusBar,
+    ScrollView,
     Switch,
     Alert,
-    TextInput,
-    Vibration,
     Linking,
     Image,
+    Modal,
+    TextInput,
+    KeyboardAvoidingView,
+    Platform,
     ActivityIndicator,
 } from 'react-native';
+import { launchImageLibrary, launchCamera } from 'react-native-image-picker';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import Icon from 'react-native-vector-icons/MaterialIcons';
-import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { useAuth } from '../contexts/AuthContext';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import type { RootStackParamList } from '../../App';
 import { useTheme } from '../contexts/ThemeContext';
-import { getBackgroundListener } from '../utils/BackgroundListener';
-import { getCheckInEnabled, saveCheckInEnabled, getDemoMode, saveDemoMode } from '../utils/storage';
+import { MOCK_PROFILE, MOCK_FAMILY } from '../care/mockData';
+import { useAuth } from '../contexts/AuthContext';
+import { getDuressPhrase, saveDuressPhrase } from '../utils/storage';
 import { api } from '../utils/apiClient';
+import { formatPhoneNumber, toE164 } from '../utils/phoneUtils';
+import RNFS from 'react-native-fs';
 
-type RootStackParamList = {
-    Settings: undefined;
-    Login: undefined;
-    LoneWorker: undefined;
-    IncidentHistory: undefined;
-    MedicalID: undefined;
+// ── Palettes ──────────────────────────────────────────────
+const DARK = {
+    bg:         '#191B21',
+    card:       '#191B21',
+    border:     'rgba(255,255,255,0.07)',
+    text:       '#FFFFFF',
+    textSec:    '#6B7280',
+    textDim:    '#374151',
+    icon:       'rgba(255,255,255,0.78)',
+    blue:       '#3B82F6',
+    green:      '#22C55E',
+    amber:      '#F59E0B',
+    red:        '#EF4444',
+    surface:    'rgba(255,255,255,0.05)',
+    trackOff:   'rgba(255,255,255,0.12)',
+    thumbColor: '#FFFFFF',
+} as const;
+
+const LIGHT = {
+    bg:         '#f7f7f7',
+    card:       '#ffffff',
+    border:     'rgba(0,0,0,0.08)',
+    text:       '#0F172A',
+    textSec:    '#6B7280',
+    textDim:    '#C4C8D0',
+    icon:       'rgba(0,0,0,0.65)',
+    blue:       '#3B82F6',
+    green:      '#22C55E',
+    amber:      '#F59E0B',
+    red:        '#EF4444',
+    surface:    'rgba(0,0,0,0.04)',
+    trackOff:   'rgba(0,0,0,0.10)',
+    thumbColor: '#FFFFFF',
+} as const;
+
+type Palette = Record<keyof typeof DARK, string>;
+
+type Props = {
+    navigation: NativeStackNavigationProp<RootStackParamList, 'Settings'>;
 };
 
-type Props = NativeStackScreenProps<RootStackParamList, 'Settings'>;
-
-/** Shape returned by GET /api/v1/users/me */
-interface UserOut {
-    id: string;
-    name?: string;
-    full_name?: string;
-    email?: string;
-    role?: string;
-    /** Raw base64 JPEG string (starts with /9j/) or a URL */
-    profile_picture?: string;
-    profile_picture_url?: string;
-    avatar_url?: string;
-    photo_url?: string;
-    phone?: string;
-    organization?: { name?: string };
-    is_active?: boolean;
-    last_seen?: string;
-}
-
-/**
- * Accepts a URL or a raw base64 string and returns a value
- * suitable for React Native's Image `uri` prop.
- */
-function toImageUri(value: string | null | undefined): string | null {
-    if (!value) return null;
-    // Already a proper URI
-    if (value.startsWith('http://') || value.startsWith('https://') || value.startsWith('data:')) {
-        return value;
-    }
-    // Raw base64 JPEG (/9j/...) or PNG (iVBOR...) → wrap in data URI
-    const mime = value.startsWith('/9j/') ? 'image/jpeg' : 'image/png';
-    return `data:${mime};base64,${value}`;
-}
-
-const CHECK_IN_INTERVALS = [
-    { label: '2 min', value: 2 },
-    { label: '5 min', value: 5 },
-    { label: '10 min', value: 10 },
-    { label: '15 min', value: 15 },
-];
-
-const SOS_COUNTDOWNS = [
-    { label: '3 s', value: 3 },
-    { label: '5 s', value: 5 },
-    { label: '10 s', value: 10 },
-];
-
-export default function SettingsScreen({ navigation }: Props) {
-    const { authState, logout } = useAuth();
-    const { colors, mode, toggleTheme } = useTheme();
-    const styles = useMemo(() => makeStyles(colors), [colors]);
-
-    // ── User Profile State ─────────────────────────────────
-    const [userProfile, setUserProfile] = useState<UserOut | null>(null);
-    const [profileLoading, setProfileLoading] = useState(false);
-    const [imageError, setImageError] = useState(false);
-
-    // Fallback display values (used while loading or if fetch fails)
-    const fallbackName =
-        (authState as any).responderProfile?.name ||
-        (authState as any).user?.name ||
-        (authState as any).name ||
-        (authState as any).email?.split('@')[0] ||
-        'Lone Worker';
-    const fallbackEmail =
-        (authState as any).user?.email ||
-        (authState as any).email ||
-        '';
-
-    // Resolved display values (prefer fresh API data)
-    const displayName = userProfile?.full_name || userProfile?.name || fallbackName;
-    const displayEmail = userProfile?.email || fallbackEmail;
-    const displayRole = userProfile?.role
-        ? userProfile.role.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
-        : '';
-    const displayOrg = userProfile?.organization?.name;
-
-    // Resolve avatar — prefer raw base64, then URL fields
-    const rawAvatar = !imageError
-        ? (userProfile?.profile_picture ||
-            userProfile?.profile_picture_url ||
-            userProfile?.avatar_url ||
-            userProfile?.photo_url ||
-            null)
-        : null;
-    const avatarUrl = toImageUri(rawAvatar);
-
-    // ── Fetch user from API ────────────────────────────────
-    useEffect(() => {
-        let cancelled = false;
-
-        setProfileLoading(true);
-        api.get<UserOut>('/users/me')
-            .then(res => {
-                if (cancelled) return;
-                // apiClient may return the data directly or wrapped
-                const data = (res as any)?.data ?? res;
-                console.log("data", data);
-                if (data && typeof data === 'object' && data.id) {
-                    setUserProfile(data as UserOut);
-                }
-            })
-            .catch(err => {
-                if (cancelled) return;
-                console.warn('[Settings] Failed to fetch user profile:', err?.message);
-            })
-            .finally(() => {
-                if (!cancelled) setProfileLoading(false);
-            });
-
-        return () => { cancelled = true; };
-    }, []);
-
-    // ── Settings State ─────────────────────────────────────
-    const [fallDetectionEnabled, setFallDetectionEnabled] = useState(true);
-    const [checkInEnabled, setCheckInEnabled] = useState(true);
-    const [checkInInterval, setCheckInInterval] = useState(5);
-    const [sosCountdown, setSosCountdown] = useState(5);
-    const [notifSound, setNotifSound] = useState(true);
-    const [notifVibration, setNotifVibration] = useState(true);
-    const [notifEnabled, setNotifEnabled] = useState(true);
-    const [highAccuracy, setHighAccuracy] = useState(true);
-    const [backgroundLocation, setBackgroundLocation] = useState(true);
-    const [contactName, setContactName] = useState('');
-    const [contactPhone, setContactPhone] = useState('');
-    const [editingContact, setEditingContact] = useState(false);
-    const [panicPhrases, setPanicPhrases] = useState<string[]>([]);
-    const [newPhrase, setNewPhrase] = useState('');
-    const [demoMode, setDemoMode] = useState(false);
-
-    useEffect(() => {
-        const listener = getBackgroundListener();
-        setPanicPhrases(listener.getPhrases());
-        getCheckInEnabled().then(setCheckInEnabled);
-        getDemoMode().then(setDemoMode);
-    }, []);
-
-    const addPanicPhrase = useCallback(async () => {
-        const phrase = newPhrase.trim();
-        if (!phrase) return;
-        const listener = getBackgroundListener();
-        await listener.addPhrase(phrase);
-        setPanicPhrases(listener.getPhrases());
-        setNewPhrase('');
-        Vibration.vibrate(50);
-    }, [newPhrase]);
-
-    const removePanicPhrase = useCallback(async (phrase: string) => {
-        Alert.alert('Remove Phrase', `Remove "${phrase}" from panic detection?`, [
-            { text: 'Cancel', style: 'cancel' },
-            {
-                text: 'Remove', style: 'destructive', onPress: async () => {
-                    const listener = getBackgroundListener();
-                    await listener.removePhrase(phrase);
-                    setPanicPhrases(listener.getPhrases());
-                },
-            },
-        ]);
-    }, []);
-
-    const handleSaveContact = useCallback(() => {
-        if (!contactName.trim() && !contactPhone.trim()) return;
-        setEditingContact(false);
-        Vibration.vibrate(50);
-    }, [contactName, contactPhone]);
-
-    const handleSignOut = useCallback(async () => {
-        Alert.alert('Sign Out', 'Are you sure you want to sign out?', [
-            { text: 'Cancel', style: 'cancel' },
-            {
-                text: 'Sign Out', style: 'destructive', onPress: async () => {
-                    await logout();
-                    navigation.reset({ index: 0, routes: [{ name: 'Login' }] });
-                },
-            },
-        ]);
-    }, [logout, navigation]);
-
-    const Section = ({ title }: { title: string }) => (
-        <Text style={styles.sectionTitle}>{title}</Text>
-    );
-
-    const Row = ({
-        label, right, onPress, border = true,
-    }: { label: string; right: React.ReactNode; onPress?: () => void; border?: boolean }) => {
-        const content = (
-            <View style={[styles.row, border && styles.rowBorder]}>
-                <Text style={styles.rowLabel}>{label}</Text>
-                {right}
-            </View>
-        );
-        return onPress
-            ? <TouchableOpacity onPress={onPress} activeOpacity={0.7}>{content}</TouchableOpacity>
-            : <>{content}</>;
-    };
-
-    // Initials avatar fallback
-    const initials = displayName
-        .split(' ')
-        .map((n: string) => n[0])
-        .join('')
-        .slice(0, 2)
-        .toUpperCase();
-
+// ── Section header ────────────────────────────────────────
+function Section({ title, T }: { title: string; T: Palette }) {
     return (
-        <View style={styles.container}>
-            <StatusBar barStyle={colors.statusBar} />
+        <Text style={[staticStyles.sectionTitle, { color: T.textSec }]}>{title}</Text>
+    );
+}
 
-            <View style={styles.header}>
-                <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backBtn}>
-                    <Icon name="arrow-back-ios" size={22} color={colors.text} />
-                </TouchableOpacity>
-                <Text style={styles.headerTitle}>Settings</Text>
-                <View style={{ width: 36 }} />
+// ── Toggle row ────────────────────────────────────────────
+function ToggleRow({
+    icon,
+    label,
+    sub,
+    value,
+    onValueChange,
+    accent,
+    isLast,
+    T,
+    styles,
+}: {
+    icon: string;
+    label: string;
+    sub?: string;
+    value: boolean;
+    onValueChange: (v: boolean) => void;
+    accent: string;
+    isLast?: boolean;
+    T: Palette;
+    styles: ReturnType<typeof makeStyles>;
+}) {
+    return (
+        <View style={[styles.row, !isLast && styles.rowBorder]}>
+            <Icon name={icon} size={22} color={value ? accent : T.icon} />
+            <View style={staticStyles.rowMid}>
+                <Text style={[staticStyles.rowLabel, { color: T.text }]}>{label}</Text>
+                {sub ? <Text style={[staticStyles.rowSub, { color: T.textSec }]}>{sub}</Text> : null}
             </View>
-
-            <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-
-                {/* USER PROFILE */}
-                <Section title="USER PROFILE" />
-                <View style={styles.card}>
-                    <View style={styles.profileCard}>
-                        {/* Avatar: image or initials */}
-                        <View style={styles.avatarWrapper}>
-                            {profileLoading ? (
-                                <View style={styles.avatarBase}>
-                                    <ActivityIndicator size="small" color={colors.accent} />
-                                </View>
-                            ) : avatarUrl ? (
-                                <Image
-                                    source={{ uri: avatarUrl }}
-                                    style={styles.avatarImage}
-                                    onError={() => setImageError(true)}
-                                />
-                            ) : (
-                                <View style={styles.avatarBase}>
-                                    <Text style={styles.avatarText}>{initials}</Text>
-                                </View>
-                            )}
-                            {/* Online indicator dot */}
-                            <View style={styles.onlineDot} />
-                        </View>
-
-                        {/* Name / email / role */}
-                        <View style={styles.profileInfo}>
-                            <Text style={styles.profileName} numberOfLines={1}>{displayName}</Text>
-                            {displayEmail ? (
-                                <Text style={styles.profileEmail} numberOfLines={1}>{displayEmail}</Text>
-                            ) : null}
-                            <View style={styles.profileBadgeRow}>
-                                {displayRole ? (
-                                    <View style={styles.roleBadge}>
-                                        <Text style={styles.roleBadgeText}>{displayRole}</Text>
-                                    </View>
-                                ) : null}
-                                {displayOrg ? (
-                                    <View style={[styles.roleBadge, { backgroundColor: `${colors.accent}15` }]}>
-                                        <Icon name="business" size={10} color={colors.accent} />
-                                        <Text style={[styles.roleBadgeText, { color: colors.accent }]}>{displayOrg}</Text>
-                                    </View>
-                                ) : null}
-                            </View>
-                        </View>
-
-                        {/* Refresh button */}
-                        <TouchableOpacity
-                            onPress={() => {
-                                setImageError(false);
-                                setProfileLoading(true);
-                                api.get<UserOut>('/users/me')
-                                    .then(res => {
-                                        const data = (res as any)?.data ?? res;
-                                        if (data?.id) setUserProfile(data as UserOut);
-                                    })
-                                    .catch(() => { })
-                                    .finally(() => setProfileLoading(false));
-                            }}
-                            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                        >
-                            <Icon name="refresh" size={20} color={colors.textMuted} />
-                        </TouchableOpacity>
-                    </View>
-                </View>
-
-                {/* APPEARANCE */}
-                <Text style={styles.sectionTitle}>APPEARANCE</Text>
-                <View style={styles.card}>
-                    <View style={styles.row}>
-                        <Text style={styles.rowLabel}>Dark Mode</Text>
-                        <Switch
-                            value={mode === 'dark'}
-                            onValueChange={toggleTheme}
-                            trackColor={{ false: colors.borderStrong, true: `${colors.accent}80` }}
-                            thumbColor={mode === 'dark' ? colors.accent : colors.textMuted}
-                        />
-                    </View>
-                    <View style={[styles.row, styles.rowBorder]}>
-                        <Text style={styles.rowLabel}>Show Demo</Text>
-                        <Switch
-                            value={demoMode}
-                            onValueChange={v => { setDemoMode(v); saveDemoMode(v); }}
-                            trackColor={{ false: colors.borderStrong, true: `${colors.accent}80` }}
-                            thumbColor={demoMode ? colors.accent : colors.textMuted}
-                        />
-                    </View>
-                </View>
-
-                {/* EMERGENCY CONTACTS */}
-                <Section title="EMERGENCY CONTACTS" />
-                <View style={styles.card}>
-                    {!editingContact ? (
-                        <>
-                            <Row
-                                label={contactName || 'Primary Responder'}
-                                right={
-                                    <View style={styles.rowMeta}>
-                                        <Text style={styles.rowMetaText}>{contactPhone || 'Not set'}</Text>
-                                        <Icon name="chevron-right" size={18} color={colors.textDisabled} />
-                                    </View>
-                                }
-                                onPress={() => setEditingContact(true)}
-                                border={false}
-                            />
-                            {contactPhone.trim().length > 0 && (
-                                <TouchableOpacity style={[styles.row, styles.rowBorder]} onPress={() => Linking.openURL(`tel:${contactPhone}`)} activeOpacity={0.7}>
-                                    <Text style={[styles.rowLabel, { color: colors.accentGreen }]}>Test Call</Text>
-                                    <Icon name="call" size={18} color={colors.accentGreen} />
-                                </TouchableOpacity>
-                            )}
-                        </>
-                    ) : (
-                        <View style={styles.editPad}>
-                            <TextInput style={styles.input} placeholder="Contact name" placeholderTextColor={colors.textDisabled} value={contactName} onChangeText={setContactName} />
-                            <View style={[styles.input, { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, marginTop: 10 }]}>
-                                <Icon name="phone" size={16} color={colors.textMuted} />
-                                <TextInput style={{ flex: 1, color: colors.text, fontSize: 14 }} placeholder="Phone number" placeholderTextColor={colors.textDisabled} value={contactPhone} onChangeText={setContactPhone} keyboardType="phone-pad" />
-                            </View>
-                            <View style={styles.editActions}>
-                                <TouchableOpacity style={styles.cancelBtn} onPress={() => setEditingContact(false)}>
-                                    <Text style={styles.cancelBtnText}>Cancel</Text>
-                                </TouchableOpacity>
-                                <TouchableOpacity style={styles.saveBtn} onPress={handleSaveContact}>
-                                    <Text style={styles.saveBtnText}>Save</Text>
-                                </TouchableOpacity>
-                            </View>
-                        </View>
-                    )}
-                </View>
-
-                {/* APP PREFERENCES */}
-                <Section title="APP PREFERENCES" />
-                <View style={styles.card}>
-                    <Row
-                        label="Check-in Interval"
-                        border={false}
-                        right={
-                            <View style={styles.seg}>
-                                {CHECK_IN_INTERVALS.map(opt => (
-                                    <TouchableOpacity key={opt.value} style={[styles.segBtn, checkInInterval === opt.value && styles.segBtnActive]} onPress={() => { setCheckInInterval(opt.value); Vibration.vibrate(30); }}>
-                                        <Text style={[styles.segText, checkInInterval === opt.value && styles.segTextActive]}>{opt.label}</Text>
-                                    </TouchableOpacity>
-                                ))}
-                            </View>
-                        }
-                    />
-                    <Row
-                        label="SOS Countdown"
-                        right={
-                            <View style={styles.seg}>
-                                {SOS_COUNTDOWNS.map(opt => (
-                                    <TouchableOpacity key={opt.value} style={[styles.segBtn, sosCountdown === opt.value && styles.segBtnRed]} onPress={() => { setSosCountdown(opt.value); Vibration.vibrate(30); }}>
-                                        <Text style={[styles.segText, sosCountdown === opt.value && styles.segTextActive]}>{opt.label}</Text>
-                                    </TouchableOpacity>
-                                ))}
-                            </View>
-                        }
-                    />
-                    <Row label="Check-in Reminders" right={<Switch value={checkInEnabled} onValueChange={v => { setCheckInEnabled(v); saveCheckInEnabled(v); }} trackColor={{ false: colors.bg, true: `${colors.accent}50` }} thumbColor={checkInEnabled ? colors.accent : colors.textMuted} />} />
-                    <Row label="Fall Detection" right={<Switch value={fallDetectionEnabled} onValueChange={setFallDetectionEnabled} trackColor={{ false: colors.bg, true: `${colors.accent}50` }} thumbColor={fallDetectionEnabled ? colors.accent : colors.textMuted} />} />
-                    <Row label="Push Notifications" right={<Switch value={notifEnabled} onValueChange={setNotifEnabled} trackColor={{ false: colors.bg, true: `${colors.accent}50` }} thumbColor={notifEnabled ? colors.accent : colors.textMuted} />} />
-                    <Row label="Sound Alerts" right={<Switch value={notifSound} onValueChange={setNotifSound} disabled={!notifEnabled} trackColor={{ false: colors.bg, true: `${colors.accent}50` }} thumbColor={notifSound && notifEnabled ? colors.accent : colors.textMuted} />} />
-                    <Row label="Vibration" right={<Switch value={notifVibration} onValueChange={setNotifVibration} disabled={!notifEnabled} trackColor={{ false: colors.bg, true: `${colors.accent}50` }} thumbColor={notifVibration && notifEnabled ? colors.accent : colors.textMuted} />} />
-                    <Row label="High-Accuracy GPS" right={<Switch value={highAccuracy} onValueChange={setHighAccuracy} trackColor={{ false: colors.bg, true: `${colors.accent}50` }} thumbColor={highAccuracy ? colors.accent : colors.textMuted} />} />
-                    <Row label="Background Location" right={<Switch value={backgroundLocation} onValueChange={setBackgroundLocation} trackColor={{ false: colors.bg, true: `${colors.accent}50` }} thumbColor={backgroundLocation ? colors.accent : colors.textMuted} />} />
-                </View>
-
-                {/* PANIC PHRASES */}
-                <Section title="PANIC PHRASES" />
-                <View style={styles.card}>
-                    {panicPhrases.length === 0 && (
-                        <View style={[styles.row, { justifyContent: 'center' }]}>
-                            <Text style={styles.emptyText}>No phrases configured</Text>
-                        </View>
-                    )}
-                    {panicPhrases.map((phrase, index) => (
-                        <View key={phrase} style={[styles.row, index > 0 && styles.rowBorder]}>
-                            <Text style={[styles.rowLabel, { fontStyle: 'italic' }]}>"{phrase}"</Text>
-                            <TouchableOpacity onPress={() => removePanicPhrase(phrase)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                                <Icon name="close" size={16} color={colors.textMuted} />
-                            </TouchableOpacity>
-                        </View>
-                    ))}
-                    <View style={[styles.row, panicPhrases.length > 0 && styles.rowBorder]}>
-                        <TextInput style={styles.phraseInput} placeholder='Add phrase e.g. "help me"' placeholderTextColor={colors.textDisabled} value={newPhrase} onChangeText={setNewPhrase} onSubmitEditing={addPanicPhrase} returnKeyType="done" />
-                        <TouchableOpacity onPress={addPanicPhrase} disabled={!newPhrase.trim()} style={[styles.addBtn, !newPhrase.trim() && { opacity: 0.3 }]}>
-                            <Icon name="add" size={18} color="#fff" />
-                        </TouchableOpacity>
-                    </View>
-                </View>
-
-                {/* MY SAFETY DATA */}
-                <Section title="MY SAFETY DATA" />
-                <View style={styles.card}>
-                    <Row label="Medical ID" right={<Icon name="chevron-right" size={20} color={colors.textDisabled} />} onPress={() => navigation.navigate('MedicalID')} border={false} />
-                    <Row label="Incident History" right={<Icon name="chevron-right" size={20} color={colors.textDisabled} />} onPress={() => navigation.navigate('IncidentHistory')} />
-                </View>
-
-                {/* SUPPORT */}
-                <Section title="SUPPORT" />
-                <View style={styles.card}>
-                    <Row label="Contact Support" right={<Icon name="chevron-right" size={20} color={colors.textDisabled} />} onPress={() => Linking.openURL('mailto:support@mantle.app')} border={false} />
-                    <Row label="Privacy Policy" right={<Icon name="chevron-right" size={20} color={colors.textDisabled} />} onPress={() => Linking.openURL('https://mantle.app/privacy')} />
-                </View>
-
-                {/* SIGN OUT */}
-                <TouchableOpacity style={styles.signOutBtn} onPress={handleSignOut} activeOpacity={0.8}>
-                    <Icon name="logout" size={18} color={colors.accentRed} />
-                    <Text style={styles.signOutText}>Sign Out</Text>
-                </TouchableOpacity>
-
-                <View style={{ height: 48 }} />
-            </ScrollView>
+            <Switch
+                value={value}
+                onValueChange={onValueChange}
+                trackColor={{ false: T.trackOff, true: accent + '80' }}
+                thumbColor={value ? accent : T.thumbColor}
+                ios_backgroundColor={T.trackOff}
+            />
         </View>
     );
 }
 
-function makeStyles(colors: ReturnType<typeof import('../contexts/ThemeContext').useTheme>['colors']) {
+// ── Nav row ───────────────────────────────────────────────
+function NavRow({
+    icon,
+    label,
+    sub,
+    onPress,
+    isLast,
+    T,
+    styles,
+}: {
+    icon: string;
+    label: string;
+    sub?: string;
+    onPress: () => void;
+    isLast?: boolean;
+    T: Palette;
+    styles: ReturnType<typeof makeStyles>;
+}) {
+    return (
+        <TouchableOpacity
+            style={[styles.row, !isLast && styles.rowBorder]}
+            activeOpacity={0.65}
+            onPress={onPress}>
+            <Icon name={icon} size={22} color={T.icon} />
+            <View style={staticStyles.rowMid}>
+                <Text style={[staticStyles.rowLabel, { color: T.text }]}>{label}</Text>
+                {sub ? <Text style={[staticStyles.rowSub, { color: T.textSec }]}>{sub}</Text> : null}
+            </View>
+            <Icon name="chevron-right" size={20} color={T.textDim} />
+        </TouchableOpacity>
+    );
+}
+
+// ── Screen ────────────────────────────────────────────────
+export default function SettingsScreen({ navigation }: Props) {
+    const insets       = useSafeAreaInsets();
+    const { mode }     = useTheme();
+    const T            = mode === 'light' ? LIGHT : DARK;
+    const styles       = useMemo(() => makeStyles(T), [T]);
+
+    const [sharing, setSharing]             = useState(MOCK_PROFILE.sharing);
+    const [notifyMeds, setNotifyMeds]       = useState(true);
+    const [notifyAppts, setNotifyAppts]     = useState(true);
+    const [notifyActivity, setNotifyActivity] = useState(true);
+    const [largeText, setLargeText]         = useState(false);
+    const [duressPhrase, setDuressPhrase]   = useState('');
+
+    useEffect(() => {
+        getDuressPhrase().then(setDuressPhrase);
+    }, []);
+
+    const familySummary = useMemo(
+        () => MOCK_FAMILY.filter(f => f.linked).map(f => f.name).join(', ') || 'None',
+        [],
+    );
+
+    const { authState, updateProfile } = useAuth();
+
+    const [profilePhotoUri, setProfilePhotoUri] = useState('');
+    const [fullProfile, setFullProfile] = useState<any>(null);
+
+    useEffect(() => {
+        api.get('/users/me').then((user: any) => {
+            setFullProfile(user);
+            if (user?.profile_picture) {
+                setProfilePhotoUri(`data:image/jpeg;base64,${user.profile_picture}`);
+            }
+        }).catch((e) => console.warn('[Settings] Failed to fetch /users/me:', e));
+    }, []);
+
+    const [editModalVisible, setEditModalVisible] = useState(false);
+    const [displayName, setDisplayName] = useState(authState.responderProfile?.name ?? '');
+
+    const handleProfileSaved = useCallback(async (updates: { name?: string; photoUri?: string; patch?: Record<string, any> }) => {
+        if (updates.photoUri !== undefined) setProfilePhotoUri(updates.photoUri);
+        if (updates.name !== undefined) {
+            setDisplayName(updates.name);
+            try {
+                await updateProfile({ name: updates.name });
+            } catch (e) {
+                console.warn('[Settings] Failed to update profile name:', e);
+            }
+        }
+        if (updates.patch) setFullProfile((prev: any) => prev ? { ...prev, ...updates.patch } : updates.patch);
+    }, [updateProfile]);
+
+    const onEditDuressPhrase = useCallback(() => {
+        Alert.prompt(
+            'Silent Safety Phrase',
+            'Say this phrase to Dar1 to silently alert your family — it will sound like normal conversation to anyone nearby.\n\nCurrent: ' + (duressPhrase || 'not set'),
+            [
+                { text: 'Cancel', style: 'cancel' },
+                {
+                    text: 'Save',
+                    onPress: (value?: string) => {
+                        const phrase = value?.trim() ?? '';
+                        saveDuressPhrase(phrase);
+                        setDuressPhrase(phrase);
+                    },
+                },
+            ],
+            'plain-text',
+            duressPhrase,
+        );
+    }, [duressPhrase]);
+
+    const onSignOut = useCallback(() => {
+        Alert.alert(
+            'Sign Out',
+            'Are you sure you want to sign out?',
+            [
+                { text: 'Cancel', style: 'cancel' },
+                {
+                    text: 'Sign Out',
+                    style: 'destructive',
+                    onPress: () => navigation.reset({ index: 0, routes: [{ name: 'Login' }] }),
+                },
+            ],
+        );
+    }, [navigation]);
+
+    return (
+        <SafeAreaView style={[staticStyles.root, { backgroundColor: T.bg }]} edges={['top']}>
+            <StatusBar
+                barStyle={mode === 'light' ? 'dark-content' : 'light-content'}
+                backgroundColor={T.bg}
+            />
+
+            {/* ── Header ─────────────────────────────────── */}
+            <View style={staticStyles.header}>
+                <TouchableOpacity
+                    onPress={() => navigation.goBack()}
+                    hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                    style={[staticStyles.backBtn, { backgroundColor: T.surface }]}>
+                    <Icon name="arrow-back" size={20} color={T.icon} />
+                </TouchableOpacity>
+                <View style={staticStyles.headerMid}>
+                    <Text style={[staticStyles.headerTitle, { color: T.text }]}>Settings</Text>
+                </View>
+            </View>
+
+            <ScrollView
+                contentContainerStyle={[staticStyles.scroll, { paddingBottom: insets.bottom + 32 }]}
+                showsVerticalScrollIndicator={false}>
+
+                {/* ── Profile ────────────────────────────── */}
+                <TouchableOpacity style={[styles.profileCard]} activeOpacity={0.8} onPress={() => setEditModalVisible(true)}>
+                    <View style={staticStyles.avatarWrap}>
+                        {profilePhotoUri
+                            ? <Image source={{ uri: profilePhotoUri }} style={staticStyles.avatarImg} />
+                            : <View style={[staticStyles.avatar, { backgroundColor: T.surface }]}>
+                                <Text style={[staticStyles.avatarTxt, { color: T.text }]}>{displayName?.[0]}</Text>
+                              </View>
+                        }
+                        <View style={[styles.avatarBadge]}>
+                            <Icon name="camera-alt" size={10} color="#fff" />
+                        </View>
+                    </View>
+                    <View style={{ flex: 1 }}>
+                        <Text style={[staticStyles.profileName, { color: T.text }]}>{displayName}</Text>
+                        {/* {(fullProfile?.phone_number || fullProfile?.email) ? (
+                            <Text style={[staticStyles.profileSub, { color: T.textSec }]}>
+                                {fullProfile?.phone_number || fullProfile?.email}
+                            </Text>
+                        ) : null} */}
+                    </View>
+                    <Icon name="chevron-right" size={20} color={T.textDim} />
+                </TouchableOpacity>
+
+                {/* ── Invite ─────────────────────────────── */}
+                <TouchableOpacity
+                    style={[styles.inviteCard]}
+                    activeOpacity={0.8}
+                    onPress={() => navigation.navigate('CircleInvite')}>
+                    <View style={styles.inviteIconWrap}>
+                        <Icon name="person-add" size={22} color="#fff" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                        <Text style={[staticStyles.rowLabel, { color: T.text }]}>Invite Someone</Text>
+                        <Text style={[staticStyles.rowSub, { color: T.textSec }]}>Add family, friends, or caregivers</Text>
+                    </View>
+                    <Icon name="chevron-right" size={20} color={T.textDim} />
+                </TouchableOpacity>
+
+                {/* ── Sharing with family ─────────────────── */}
+                <Section title="SHARING WITH FAMILY" T={T} />
+                <View style={styles.card}>
+                    <ToggleRow
+                        icon="assignment-turned-in"
+                        label="Daily Routine"
+                        sub={`Share your calendar`}
+                        value={sharing.routines}
+                        onValueChange={v => setSharing(s => ({ ...s, routines: v }))}
+                        accent={T.blue}
+                        T={T}
+                        styles={styles}
+                    />
+                    <ToggleRow
+                        icon="favorite"
+                        label="Safe Score"
+                        sub="Your safe score"
+                        value={sharing.score}
+                        onValueChange={v => setSharing(s => ({ ...s, score: v }))}
+                        accent={T.blue}
+                        T={T}
+                        styles={styles}
+                    />
+                    <ToggleRow
+                        icon="location-on"
+                        label="Location"
+                        sub="Where you are right now"
+                        value={sharing.location}
+                        onValueChange={v => setSharing(s => ({ ...s, location: v }))}
+                        accent={T.green}
+                        isLast
+                        T={T}
+                        styles={styles}
+                    />
+                </View>
+
+                {/* ── Notifications ───────────────────────── */}
+                <Section title="REMINDERS & ALERTS" T={T} />
+                <View style={styles.card}>
+                    <ToggleRow
+                        icon="medication"
+                        label="Medication Reminders"
+                        sub="Alerts when it's time to take pills"
+                        value={notifyMeds}
+                        onValueChange={setNotifyMeds}
+                        accent={T.blue}
+                        T={T}
+                        styles={styles}
+                    />
+                    <ToggleRow
+                        icon="event"
+                        label="Appointment Alerts"
+                        sub="30 minutes before each appointment"
+                        value={notifyAppts}
+                        onValueChange={setNotifyAppts}
+                        accent={T.blue}
+                        T={T}
+                        styles={styles}
+                    />
+                    <ToggleRow
+                        icon="directions-walk"
+                        label="Activity Check-Ins"
+                        sub="Nudge if no movement detected"
+                        value={notifyActivity}
+                        onValueChange={setNotifyActivity}
+                        accent={T.blue}
+                        isLast
+                        T={T}
+                        styles={styles}
+                    />
+                </View>
+
+                {/* ── Display ─────────────────────────────── */}
+                <Section title="DISPLAY" T={T} />
+                <View style={styles.card}>
+                    <ToggleRow
+                        icon="format-size"
+                        label="Extra Large Text"
+                        sub="Makes everything easier to read"
+                        value={largeText}
+                        onValueChange={setLargeText}
+                        accent={T.blue}
+                        isLast
+                        T={T}
+                        styles={styles}
+                    />
+                </View>
+
+                {/* ── Emergency ───────────────────────────── */}
+                <Section title="IN AN EMERGENCY" T={T} />
+                <View style={styles.card}>
+                    <NavRow
+                        icon="people"
+                        label="My People"
+                        sub={`Configure access for your family`}
+                        onPress={() => navigation.navigate('MyPeople')}
+                        T={T}
+                        styles={styles}
+                    />
+                    <NavRow
+                        icon="local-hospital"
+                        label="Medical ID"
+                        sub="Blood type, allergies, conditions"
+                        onPress={() => {}}
+                        T={T}
+                        styles={styles}
+                    />
+                    <NavRow
+                        icon="record-voice-over"
+                        label="Silent Safety Phrase"
+                        sub={duressPhrase ? `"${duressPhrase}"` : 'Tap to set a phrase'}
+                        onPress={onEditDuressPhrase}
+                        isLast
+                        T={T}
+                        styles={styles}
+                    />
+                </View>
+
+                {/* ── Support ─────────────────────────────── */}
+                <Section title="SUPPORT" T={T} />
+                <View style={styles.card}>
+                    <NavRow
+                        icon="headset-mic"
+                        label="Contact Support"
+                        sub="We're here to help"
+                        onPress={() => Linking.openURL('mailto:support@dar1.ai')}
+                        T={T}
+                        styles={styles}
+                    />
+                    <NavRow
+                        icon="privacy-tip"
+                        label="Privacy Policy"
+                        onPress={() => Linking.openURL('https://dar1.ai/privacy-policy')}
+                        isLast
+                        T={T}
+                        styles={styles}
+                    />
+                </View>
+
+                {/* ── Sign out ─────────────────────────────── */}
+                <TouchableOpacity
+                    style={[styles.signOutBtn]}
+                    activeOpacity={0.8}
+                    onPress={onSignOut}>
+                    <Icon name="logout" size={18} color={T.red} />
+                    <Text style={[staticStyles.signOutTxt, { color: T.red }]}>Sign Out</Text>
+                </TouchableOpacity>
+
+            </ScrollView>
+
+            <EditProfileModal
+                visible={editModalVisible}
+                profile={fullProfile ?? authState.responderProfile}
+                initialPhotoUri={profilePhotoUri}
+                onClose={() => setEditModalVisible(false)}
+                onSaved={handleProfileSaved}
+                T={T}
+            />
+        </SafeAreaView>
+    );
+}
+
+// ── Theme-dependent styles ────────────────────────────────
+function makeStyles(T: Palette) {
     return StyleSheet.create({
-        container: { flex: 1, backgroundColor: colors.bg },
-
-        header: {
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            paddingTop: 56,
-            paddingHorizontal: 20,
-            paddingBottom: 14,
-            borderBottomWidth: 1,
-            borderBottomColor: colors.border,
-        },
-        backBtn: { padding: 4, width: 36 },
-        headerTitle: { fontSize: 17, fontWeight: '700', color: colors.text },
-
-        scroll: { flex: 1 },
-        scrollContent: { paddingHorizontal: 20, paddingTop: 10 },
-
-        sectionTitle: {
-            fontSize: 11,
-            fontWeight: '700',
-            color: colors.textMuted,
-            letterSpacing: 1.5,
-            marginBottom: 8,
-            marginTop: 24,
-            textTransform: 'uppercase',
-        },
-
-        card: {
-            backgroundColor: colors.bgCard,
-            borderRadius: 14,
-            overflow: 'hidden',
-            borderWidth: colors.isDark ? 0 : 1,
-            borderColor: colors.border,
-        },
-
-        // ── Profile Card ─────────────────────────────────────
         profileCard: {
             flexDirection: 'row',
             alignItems: 'center',
-            padding: 16,
+            backgroundColor: T.card,
+            borderRadius: 16,
+            borderWidth: 1,
+            borderColor: T.border,
+            paddingHorizontal: 20,
+            paddingVertical: 16,
             gap: 14,
+            marginBottom: 24,
         },
-        avatarWrapper: {
-            position: 'relative',
+        card: {
+            backgroundColor: T.card,
+            borderRadius: 16,
+            borderWidth: 1,
+            borderColor: T.border,
+            overflow: 'hidden',
+            marginBottom: 10,
         },
-        avatarBase: {
-            width: 56,
-            height: 56,
-            borderRadius: 28,
-            backgroundColor: colors.borderStrong,
-            alignItems: 'center',
-            justifyContent: 'center',
-        },
-        avatarImage: {
-            width: 56,
-            height: 56,
-            borderRadius: 28,
-            backgroundColor: colors.borderStrong,
-        },
-        avatarText: { fontSize: 20, fontWeight: '700', color: colors.text },
-        onlineDot: {
-            position: 'absolute',
-            bottom: 1,
-            right: 1,
-            width: 13,
-            height: 13,
-            borderRadius: 7,
-            backgroundColor: '#10b981',
-            borderWidth: 2,
-            borderColor: colors.bgCard,
-        },
-        profileInfo: {
-            flex: 1,
-            gap: 4,
-        },
-        profileName: {
-            fontSize: 16,
-            fontWeight: '700',
-            color: colors.text,
-        },
-        profileEmail: {
-            fontSize: 13,
-            color: colors.textMuted,
-        },
-        profileBadgeRow: {
-            flexDirection: 'row',
-            flexWrap: 'wrap',
-            gap: 6,
-            marginTop: 4,
-        },
-        roleBadge: {
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 4,
-            backgroundColor: `${colors.accent}20`,
-            paddingHorizontal: 8,
-            paddingVertical: 3,
-            borderRadius: 6,
-        },
-        roleBadgeText: {
-            fontSize: 10,
-            fontWeight: '700',
-            color: colors.accent,
-            textTransform: 'uppercase',
-            letterSpacing: 0.5,
-        },
-
         row: {
             flexDirection: 'row',
             alignItems: 'center',
-            paddingVertical: 14,
-            paddingHorizontal: 16,
-            gap: 12,
+            paddingHorizontal: 20,
+            paddingVertical: 16,
+            gap: 14,
         },
         rowBorder: {
-            borderTopWidth: 1,
-            borderTopColor: colors.borderSubtle,
+            borderBottomWidth: StyleSheet.hairlineWidth,
+            borderBottomColor: T.border,
         },
-        rowLabel: {
-            flex: 1,
-            fontSize: 15,
-            color: colors.text,
-            fontWeight: '500',
-        },
-        rowMeta: {
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 4,
-        },
-        rowMetaText: {
-            fontSize: 14,
-            color: colors.textMuted,
-        },
-
-        // Segmented control
-        seg: { flexDirection: 'row', gap: 4 },
-        segBtn: {
-            paddingVertical: 6,
-            paddingHorizontal: 10,
-            borderRadius: 8,
-            backgroundColor: colors.bg,
-            borderWidth: 1,
-            borderColor: colors.borderStrong,
-        },
-        segBtnActive: { backgroundColor: `${colors.accent}22`, borderColor: colors.accent },
-        segBtnRed: { backgroundColor: `${colors.accent}22`, borderColor: colors.accent },
-        segText: { fontSize: 12, fontWeight: '600', color: colors.textMuted },
-        segTextActive: { color: colors.isDark ? '#fff' : colors.accent },
-
-        // Panic phrases
-        phraseInput: { flex: 1, fontSize: 14, color: colors.text },
-        addBtn: {
-            width: 30,
-            height: 30,
-            borderRadius: 15,
-            backgroundColor: colors.accentRed,
-            alignItems: 'center',
-            justifyContent: 'center',
-        },
-        emptyText: { fontSize: 13, color: colors.textDisabled },
-
-        // Contact edit
-        editPad: { padding: 16, gap: 0 },
-        input: {
-            backgroundColor: colors.bg,
-            borderRadius: 10,
-            paddingVertical: 12,
-            paddingHorizontal: 12,
-            color: colors.text,
-            fontSize: 14,
-            borderWidth: 1,
-            borderColor: colors.borderStrong,
-        },
-        editActions: { flexDirection: 'row', gap: 8, marginTop: 12 },
-        cancelBtn: {
-            flex: 1, paddingVertical: 12, borderRadius: 10,
-            borderWidth: 1, borderColor: colors.borderStrong, alignItems: 'center',
-        },
-        cancelBtnText: { fontSize: 14, fontWeight: '600', color: colors.textMuted },
-        saveBtn: {
-            flex: 2, paddingVertical: 12, borderRadius: 10,
-            backgroundColor: colors.accent, alignItems: 'center',
-        },
-        saveBtnText: { fontSize: 14, fontWeight: '700', color: '#fff' },
-
-        // Sign out
         signOutBtn: {
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'center',
-            gap: 10,
-            marginTop: 32,
+            gap: 8,
+            marginTop: 14,
             paddingVertical: 16,
-            borderRadius: 14,
-            backgroundColor: `${colors.accentRed}30`,
+            borderRadius: 16,
             borderWidth: 1,
-            borderColor: `${colors.accentRed}30`,
+            borderColor: T.red + '40',
+            backgroundColor: T.red + '0D',
         },
-        signOutText: { fontSize: 15, fontWeight: '700', color: colors.accentRed },
+        inviteCard: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            backgroundColor: T.card,
+            borderRadius: 16,
+            borderWidth: 1,
+            borderColor: T.border,
+            paddingHorizontal: 20,
+            paddingVertical: 16,
+            gap: 14,
+            marginBottom: 10,
+        },
+        inviteIconWrap: {
+            width: 40,
+            height: 40,
+            borderRadius: 12,
+            backgroundColor: T.green,
+            alignItems: 'center',
+            justifyContent: 'center',
+        },
+        avatarBadge: {
+            position: 'absolute',
+            bottom: -1,
+            right: -3,
+            width: 18,
+            height: 18,
+            borderRadius: 9,
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: T.blue,
+            borderWidth: 1.5,
+            borderColor: T.card,
+        },
     });
 }
+
+// ── Static styles ─────────────────────────────────────────
+const staticStyles = StyleSheet.create({
+    root: { flex: 1 },
+
+    header: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: 16,
+        paddingTop: 10,
+        paddingBottom: 14,
+        gap: 12,
+    },
+    backBtn: {
+        width: 36,
+        height: 36,
+        borderRadius: 18,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    headerMid: { flex: 1 },
+    headerTitle: { fontSize: 19, fontWeight: '700' },
+
+    scroll: { paddingHorizontal: 16, paddingTop: 6 },
+
+    sectionTitle: {
+        fontSize: 11,
+        fontWeight: '700',
+        letterSpacing: 1.5,
+        textTransform: 'uppercase',
+        marginBottom: 8,
+        marginTop: 20,
+        marginLeft: 4,
+    },
+
+    avatarWrap: { position: 'relative', width: 44, height: 44 },
+    avatarImg: { width: 44, height: 44, borderRadius: 22 },
+    avatar: {
+        width: 44,
+        height: 44,
+        borderRadius: 22,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    avatarTxt: { fontSize: 18, fontWeight: '700' },
+    nameRow: { flexDirection: 'row', alignItems: 'center' },
+    profileName: { fontSize: 16, fontWeight: '700' },
+    profileSub:  { fontSize: 13, marginTop: 3 },
+
+    rowMid:  { flex: 1 },
+    rowLabel: { fontSize: 15, fontWeight: '500' },
+    rowSub:   { fontSize: 13, marginTop: 3 },
+
+    signOutTxt: { fontSize: 15, fontWeight: '600' },
+});
+
+// ── Edit Profile Modal ────────────────────────────────────
+
+function FieldRow({
+    label, value, onChangeText, placeholder, keyboardType, isLast, T,
+}: {
+    label: string; value: string; onChangeText: (t: string) => void;
+    placeholder?: string; keyboardType?: any; isLast?: boolean; T: Palette;
+}) {
+    return (
+        <View style={[mStyles.fieldRow, !isLast && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: T.border }]}>
+            <Text style={[mStyles.fieldLabel, { color: T.textSec }]}>{label}</Text>
+            <TextInput
+                style={[mStyles.fieldInput, { color: T.text }]}
+                value={value}
+                onChangeText={onChangeText}
+                placeholder={placeholder}
+                placeholderTextColor={T.textSec}
+                keyboardType={keyboardType}
+                autoCapitalize="none"
+            />
+        </View>
+    );
+}
+
+function EditProfileModal({
+    visible, profile, initialPhotoUri, onClose, onSaved, T,
+}: {
+    visible: boolean;
+    profile: any;
+    initialPhotoUri: string;
+    onClose: () => void;
+    onSaved: (updates: { name?: string; photoUri?: string; patch?: Record<string, any> }) => void;
+    T: Palette;
+}) {
+    const [name,  setName]  = useState('');
+    const [phone, setPhone] = useState('');
+    const [email, setEmail] = useState('');
+    const [dob,   setDob]   = useState('');
+    const [gender, setGender] = useState('');
+    const [photoUri,    setPhotoUri]    = useState('');
+    const [photoBase64, setPhotoBase64] = useState<string | 'REMOVE' | null>(null);
+    const [saving, setSaving] = useState(false);
+
+    const { allMemberships, activeMembership, switchCircle } = useAuth();
+
+    // Parse ISO datetime to YYYY-MM-DD for display
+    const parseDob = (raw: string | null | undefined): string => {
+        if (!raw) return '';
+        return raw.length >= 10 ? raw.slice(0, 10) : raw;
+    };
+
+    useEffect(() => {
+        if (visible) {
+            console.log('[EditProfileModal] visible, initializing form state from profile:', profile);
+            setName(profile?.name ?? '');
+            setPhone(formatPhoneNumber(profile?.phone_number ?? ''));
+            setEmail(profile?.email ?? '');
+            setDob(parseDob(profile?.date_of_birth));
+            setGender(profile?.gender ?? '');
+            setPhotoUri(initialPhotoUri);
+            setPhotoBase64(null);
+        }
+    }, [visible, profile, initialPhotoUri]);
+
+    const pickPhoto = async (source: 'camera' | 'library') => {
+        const result = source === 'camera'
+            ? await launchCamera({ mediaType: 'photo', quality: 0.8, maxWidth: 400, maxHeight: 400 })
+            : await launchImageLibrary({ mediaType: 'photo', quality: 0.8, maxWidth: 400, maxHeight: 400 });
+        if (result.didCancel || !result.assets?.[0]?.uri) return;
+        const uri = result.assets[0].uri!;
+        const base64 = await RNFS.readFile(uri.replace('file://', ''), 'base64');
+        setPhotoUri(`data:image/jpeg;base64,${base64}`);
+        setPhotoBase64(base64);
+    };
+
+    const onPhotoPress = () => Alert.alert('Profile Photo', undefined, [
+        { text: 'Take Photo',          onPress: () => pickPhoto('camera') },
+        { text: 'Choose from Library', onPress: () => pickPhoto('library') },
+        ...(photoUri ? [{ text: 'Remove Photo', style: 'destructive' as const, onPress: () => { setPhotoUri(''); setPhotoBase64('REMOVE'); } }] : []),
+        { text: 'Cancel', style: 'cancel' },
+    ]);
+
+    const onSave = async () => {
+        const phoneStarted = phone.replace(/\D/g, '').replace(/^1/, '').length > 0;
+        if (phoneStarted && !toE164(phone)) {
+            Alert.alert('Error', 'Enter a complete 10-digit phone number, or clear it entirely.');
+            return;
+        }
+        setSaving(true);
+        try {
+            const patch: Record<string, any> = {};
+            console.log('[EditProfileModal] onSave — profile snapshot:', { name: profile?.name, phone_number: profile?.phone_number, email: profile?.email, gender: profile?.gender, dob: profile?.date_of_birth });
+            console.log('[EditProfileModal] onSave — form state:', { name, phone, email, gender, dob });
+            if (name.trim()  !== (profile?.name  ?? '')) patch.name  = name.trim();
+            if (toE164(phone) !== (profile?.phone_number ?? '')) patch.phone_number = toE164(phone);
+            if (email.trim() !== (profile?.email ?? '')) patch.email = email.trim();
+            const origDob = parseDob(profile?.date_of_birth);
+            if (dob.trim() !== origDob) patch.date_of_birth = dob.trim() ? `${dob.trim()}T00:00:00Z` : null;
+            if (gender       !== (profile?.gender ?? ''))        patch.gender = gender || null;
+            if (photoBase64 === 'REMOVE') patch.profile_picture = null;
+            else if (photoBase64)         patch.profile_picture = photoBase64;
+
+            console.log('[EditProfileModal] patch keys:', Object.keys(patch));
+            if (Object.keys(patch).length > 0) {
+                const res = await api.patch('/users/me', patch);
+                console.log('[EditProfileModal] patch response:', res);
+            } else {
+                console.log('[EditProfileModal] no changes detected, skipping API call');
+            }
+
+            onSaved({
+                name:     patch.name,
+                photoUri: photoBase64 === 'REMOVE' ? '' : (photoBase64 ? photoUri : undefined),
+                patch,
+            });
+            onClose();
+        } catch (err: any) {
+            console.error('[EditProfileModal] onSave failed:', err);
+            Alert.alert('Error', err?.message || 'Could not save changes. Please try again.');
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    return (
+        <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
+            <SafeAreaView style={{ flex: 1, backgroundColor: T.bg }}>
+                {/* Header */}
+                <View style={[mStyles.modalHeader, { borderBottomColor: T.border }]}>
+                    <TouchableOpacity onPress={onClose} style={mStyles.headerBtn}>
+                        <Text style={{ color: T.blue, fontSize: 16 }}>Cancel</Text>
+                    </TouchableOpacity>
+                    <Text style={[mStyles.modalTitle, { color: T.text }]}>Edit Profile</Text>
+                    <TouchableOpacity onPress={onSave} disabled={saving} style={[mStyles.headerBtn, { alignItems: 'flex-end' }]}>
+                        {saving
+                            ? <ActivityIndicator size="small" color={T.green} />
+                            : <Text style={{ color: T.green, fontSize: 16, fontWeight: '600' }}>Save</Text>}
+                    </TouchableOpacity>
+                </View>
+
+                <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
+                    <ScrollView contentContainerStyle={mStyles.modalContent} keyboardShouldPersistTaps="handled">
+
+                        {/* Photo */}
+                        <TouchableOpacity style={mStyles.photoSection} onPress={onPhotoPress} activeOpacity={0.8}>
+                            {photoUri
+                                ? <Image source={{ uri: photoUri }} style={mStyles.photoCircle} />
+                                : <View style={[mStyles.photoCircle, mStyles.photoPlaceholder, { backgroundColor: T.surface }]}>
+                                    <Icon name="person" size={36} color={T.textSec} />
+                                  </View>}
+                            <View style={[mStyles.cameraBadge, { backgroundColor: T.blue }]}>
+                                <Icon name="camera-alt" size={14} color="#fff" />
+                            </View>
+                            <Text style={[mStyles.photoLabel, { color: T.textSec }]}>Change Photo</Text>
+                        </TouchableOpacity>
+
+                        {/* Info fields */}
+                        <View style={[mStyles.section, { backgroundColor: T.card, borderColor: T.border }]}>
+                            <FieldRow label="Name"  value={name}  onChangeText={setName}  placeholder="Your name"      T={T} isLast />
+                        </View>
+
+                        <View style={[mStyles.section, { backgroundColor: T.card, borderColor: T.border }]}>
+                            <FieldRow label="Mobile"        value={phone} onChangeText={t => setPhone(p => formatPhoneNumber(t, p))} placeholder="+1 555 000 0000" keyboardType="phone-pad"    T={T} />
+                            <FieldRow label="Email"         value={email} onChangeText={setEmail} placeholder="you@example.com" keyboardType="email-address" T={T} isLast />
+                        </View>
+
+                        {/* Safety Group */}
+                        {allMemberships.length > 0 && (
+                            <>
+                                <Text style={[staticStyles.sectionTitle, { color: T.textSec, marginLeft: 4 }]}>SAFETY GROUPS WITH MY RESPONDER(S)</Text>
+                                <Text style={[mStyles.groupHint, { color: T.textSec }]}>
+                                    Choose the group whose responders receive your SOS call for emergency assistance. It won't go to all groups.
+                                </Text>
+                                <View style={[mStyles.section, { backgroundColor: T.card, borderColor: T.border }]}>
+                                    {allMemberships.map((m, i) => (
+                                        <TouchableOpacity
+                                            key={m.org_id}
+                                            style={[mStyles.genderRow, i < allMemberships.length - 1 && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: T.border }]}
+                                            onPress={() => switchCircle(m.org_id)}
+                                            activeOpacity={0.7}>
+                                            <Text style={[mStyles.genderLabel, { color: T.text }]}>{m.org_name}</Text>
+                                            {activeMembership?.org_id === m.org_id && <Icon name="check" size={18} color={T.green} />}
+                                        </TouchableOpacity>
+                                    ))}
+                                </View>
+                            </>
+                        )}
+
+                    </ScrollView>
+                </KeyboardAvoidingView>
+            </SafeAreaView>
+        </Modal>
+    );
+}
+
+const mStyles = StyleSheet.create({
+    modalHeader: {
+        flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+        paddingHorizontal: 16, paddingVertical: 14,
+        borderBottomWidth: StyleSheet.hairlineWidth,
+    },
+    modalTitle: { fontSize: 17, fontWeight: '700' },
+    headerBtn:  { minWidth: 64 },
+    modalContent: { paddingHorizontal: 16, paddingTop: 28, paddingBottom: 60 },
+    photoSection: { alignItems: 'center', marginBottom: 32 },
+    photoCircle:  { width: 84, height: 84, borderRadius: 42 },
+    photoPlaceholder: { alignItems: 'center', justifyContent: 'center' },
+    cameraBadge: {
+        position: 'absolute', top: 60, left: '55%',
+        width: 26, height: 26, borderRadius: 13,
+        alignItems: 'center', justifyContent: 'center',
+    },
+    photoLabel: { fontSize: 13, fontWeight: '500', marginTop: 8 },
+    section: {
+        borderRadius: 12, borderWidth: StyleSheet.hairlineWidth,
+        overflow: 'hidden', marginBottom: 20,
+    },
+    fieldRow: {
+        flexDirection: 'row', alignItems: 'center',
+        paddingHorizontal: 16, paddingVertical: 13, gap: 12,
+    },
+    fieldLabel: { width: 110, fontSize: 14, fontWeight: '500' },
+    fieldInput: { flex: 1, fontSize: 15, paddingVertical: 2 },
+    genderRow: {
+        flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+        paddingHorizontal: 16, paddingVertical: 15,
+    },
+    genderLabel: { fontSize: 15 },
+    groupHint: { fontSize: 12, marginLeft: 4, marginBottom: 8, lineHeight: 16 },
+});

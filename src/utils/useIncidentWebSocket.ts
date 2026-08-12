@@ -10,12 +10,12 @@
 
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { AppState } from 'react-native';
-import { getAccessToken } from './apiClient';
+import { API_BASE_URL, getAccessToken } from './apiClient';
 import { getCurrentTimestamp } from './storage';
 import { classifyIncident } from './sosApi';
 import type { TimelineEntry } from '../types';
 
-const WS_BASE = 'wss://mantle-backend.onrender.com/api/v1/incidents';
+const WS_BASE = (API_BASE_URL || '').replace(/^http/, 'ws') + '/incidents';
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const RECONNECT_BASE_MS = 2_000;
 const RECONNECT_MAX_MS = 30_000;
@@ -30,7 +30,7 @@ function statusToStep(status: string): number | null {
     return null;
 }
 
-function mapRawMessage(rawMsg: any): TimelineEntry {
+export function mapRawMessage(rawMsg: any): TimelineEntry {
     const sType = (rawMsg.sender_type || rawMsg.type_tag || '').toLowerCase();
     const mType = (rawMsg.message_type || '').toLowerCase();
     const senderName: string = rawMsg.sender_name || rawMsg.meta?.sender_name || '';
@@ -39,10 +39,10 @@ function mapRawMessage(rawMsg: any): TimelineEntry {
     const isTranscript = mType === 'audio_transcript';
 
     let senderDisplay: string;
-    if (isAi) senderDisplay = 'MANTLE AI';
+    if (isAi) senderDisplay = 'dar1';
     else if (sType === 'initiator' || sType === 'lone_worker') senderDisplay = 'YOU';
     else if (sType === 'responder') senderDisplay = `RESPONDER (${senderName || 'Responder'})`;
-    else if (sType === 'operator' || sType === 'human' || sType === 'dispatcher' || sType === 'commander') senderDisplay = senderName || 'DISPATCH CENTER';
+    else if (sType === 'operator' || sType === 'human' || sType === 'dispatcher') senderDisplay = senderName || 'DISPATCH CENTER';
     else if (sType === 'system') senderDisplay = 'SYSTEM';
     else senderDisplay = senderName || sType.toUpperCase() || 'SYSTEM';
 
@@ -89,12 +89,27 @@ export interface WSHookOptions {
     onTranscriptSessionFinalized?: (data: { sessionId: string; messageId: string; chunkCount: number }) => void;
 }
 
+export type WSTelemetryEventType =
+    | 'battery'
+    | 'connectivity'
+    | 'location'
+    | 'speed'
+    | 'heart_rate'
+    | 'fall_detected'
+    | 'audio_analysis'
+    | 'custom';
+
 export interface WSHookResult {
     connected: boolean;
     /** Index into RESPONSE_STEPS array, driven by incident.updated events */
     responseStep: number;
     /** Send a raw object over the WS (no-op if not connected) */
     send: (payload: object) => void;
+    /**
+     * Send a telemetry event over the WS connection.
+     * Shape: { "type": "telemetry", "event_type": "...", "data": { ... } }
+     */
+    sendTelemetry: (eventType: WSTelemetryEventType, data: Record<string, unknown>) => void;
 }
 
 export function useIncidentWebSocket({
@@ -192,7 +207,13 @@ export function useIncidentWebSocket({
                 case 'snapshot': {
                     // Initial dump — replay any messages we haven't seen
                     const messages: any[] = data.messages ?? [];
-                    messages.forEach(msg => onMessageRef.current(mapRawMessage(msg)));
+                    messages.forEach(msg => {
+                        onMessageRef.current(mapRawMessage(msg));
+                        // Advance lastSeq so reconnects use the correct replay point
+                        if (msg.seq != null && (lastSeqRef.current == null || msg.seq > lastSeqRef.current)) {
+                            lastSeqRef.current = msg.seq;
+                        }
+                    });
                     if (data.incident?.status) {
                         const step = statusToStep(data.incident.status);
                         if (step != null) setResponseStep(step);
@@ -212,7 +233,7 @@ export function useIncidentWebSocket({
                         id: action.id ?? `action-${Date.now()}`,
                         type: 'AI_ACTION',
                         badge: 'ACTION',
-                        sender: 'MANTLE AI',
+                        sender: 'dar1',
                         timestamp: getCurrentTimestamp(),
                         content: action.description ?? action.content ?? JSON.stringify(action),
                     });
@@ -319,5 +340,9 @@ export function useIncidentWebSocket({
         };
     }, [incidentId]);
 
-    return { connected, responseStep, send };
+    const sendTelemetry = useCallback((eventType: WSTelemetryEventType, data: Record<string, unknown>) => {
+        send({ type: 'telemetry', event_type: eventType, data });
+    }, [send]);
+
+    return { connected, responseStep, send, sendTelemetry };
 }
